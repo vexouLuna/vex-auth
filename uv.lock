@@ -280,19 +280,20 @@ wheels = [
 
 [[package]]
 name = "fastapi"
-version = "0.143.3"
+version = "0.165.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "annotated-doc" },
+    { name = "anyio" },
     { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "starlette" },
     { name = "typing-extensions" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/38/d5/b0aeb0b303650ac87b0411de4aaf3f901b06042dcc3fb00f30b97b7ff585/fastapi-0.143.3.tar.gz", hash = "sha256:b9ab567ee57afb4454004ce04c889f8f0160ac47946b99795887cd6e88484848", size = 469834, upload-time = "2026-10-16T14:14:13.31Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/06/01d4248ce9aa478969328411e9028c04b07df549239f720457e0a3e8c7a7/fastapi-0.165.1.tar.gz", hash = "sha256:d8c10e536963d61a40379cc9e7e3dc677b4be27061aa4c8b5332dea7ec30c4a8", size = 558685, upload-time = "2026-12-03T13:11:39.62Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2c/1a/03d246befcf307219bb2161c97d8c5d314f84125bf7dd245730a28589828/fastapi-0.143.3-py3-none-any.whl", hash = "sha256:75e8bd68e2f52f77d29b2879749c257d64de2d85282d25270caf2bfccce5efe5", size = 144849, upload-time = "2026-10-16T14:14:11.763Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/f7/7b5ee0a6b83e48196f2b7c7f407c917dbaa5996f37e91aa29e4c0f258fe7/fastapi-0.165.1-py3-none-any.whl", hash = "sha256:67064692e45839910709f7d39e1ebaafcc7af022e3b2e1d3a80eea6baceb3c8b", size = 159878, upload-time = "2026-12-03T13:11:38.202Z" },
 ]
 
 [[package]]
@@ -1136,7 +1137,7 @@ dev = [
 requires-dist = [
     { name = "alembic", specifier = ">=1.20.0" },
     { name = "cryptography", specifier = ">=50.0.2" },
-    { name = "fastapi", specifier = ">=0.143.3" },
+    { name = "fastapi", specifier = ">=0.165.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.4.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.3.6" },
