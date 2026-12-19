@@ -82,6 +82,8 @@ class Settings(BaseSettings):
     home_url: str = "https://vexoul.net"
     # Comma-separated Twitch user ids that may delete anyone's comment.
     moderator_ids: str = ""
+    # Comma-separated Twitch user ids that may use the permissions page (/v2/permissions), from home_url only.
+    admin_ids: str = ""
     # The backends, as a JSON list of {id, secret, redirect_uris, scopes, [social_site]}. Either inline or in a file
     # (a mounted secret); the file wins when both are set.
     clients: SecretStr = SecretStr("[]")
@@ -123,6 +125,10 @@ class Settings(BaseSettings):
     @cached_property
     def moderators(self) -> frozenset[str]:
         return frozenset(i.strip() for i in self.moderator_ids.split(",") if i.strip())
+
+    @cached_property
+    def admins(self) -> frozenset[str]:
+        return frozenset(i.strip() for i in self.admin_ids.split(",") if i.strip())
 
     @cached_property
     def social_sites(self) -> frozenset[str]:

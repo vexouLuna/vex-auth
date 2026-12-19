@@ -190,6 +190,8 @@ def make_settings(**kw: Any) -> Settings:
         "clients": CLIENTS,
         "cookie_secure": False,
         "moderator_ids": "300",
+        "admin_ids": "300",
+        "home_url": SITE,
     }
     base.update(kw)
     return Settings(_env_file=None, **base)  # type: ignore[call-arg]
