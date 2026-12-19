@@ -105,12 +105,15 @@ route has a `/v2` twin that follows [`.conventions/API.md`](.conventions/API.md)
   | `GET /v2/social/{site}/{item}` | anyone | `{likes, liked, comments}` |
   | `GET /v2/likes/{site}[?limit=&cursor=]` | anyone | what the caller liked there: `{items: [{item, created_at}], next_cursor}` |
   | `PUT` / `DELETE /v2/likes/{site}/{item}` | anyone | like, unlike; answers `{likes, liked}` |
-  | `GET /v2/comments/{site}/{item}[?limit=&cursor=]` | anyone | newest first: `{id, user, body, created_at, likes, liked, can_delete}` |
-  | `POST /v2/comments/{site}/{item}` | signed in | `{body}`, plain text, 1 to 500 characters, 5 a minute |
+  | `GET /v2/comments/{site}/{item}[?limit=&cursor=]` | anyone | newest first: `{id, item, user, body, created_at, likes, liked, can_delete}` |
+  | `GET /v2/comments/{site}[?limit=&cursor=]` | anyone | the same, for the whole site |
+  | `POST /v2/comments/{site}/{item}` | signed in, 403 `comments_blocked` for someone the site blocked | `{body}`, plain text, 1 to 500 characters, 5 a minute |
   | `DELETE /v2/comments/{id}` | signed in | the author's own, or any for a moderator (`AUTH_MODERATOR_IDS`) |
   | `PUT` / `DELETE /v2/comments/{id}/like` | anyone | like, unlike a comment; answers `{likes, liked}` |
   | `GET /v2/social/{site}[?limit=&cursor=]` | the site's backend | `{items: [{item, likes, comments}], next_cursor}` for every item with any |
   | `DELETE /v2/social/{site}/{item}` | the site's backend | the item is gone: drops its likes and comments |
+  | `DELETE /v2/social/{site}/comments/{id}` | the site's backend | removed by a moderator of the site; answers `{item}` |
+  | `PUT` / `DELETE /v2/social/{site}/blocks/{twitch id}` | the site's backend | they can't comment there, or can again. What they wrote stays |
 
   **Likes need no account.** The first one gives the browser a random id in an HttpOnly cookie, of which only a
   hash is stored. Signing in moves that browser's likes to the user, counted once, and removes the cookie.
@@ -162,7 +165,7 @@ The backends find out through `GET /v1/sessions/{sid}`, which now answers `200 {
 drops its session at its next check (at most a minute later); the bot's admin checks the same way.
 
 **Not deleted**, because nothing ties it to the user: likes a browser made while signed out and never claimed by
-signing in.
+signing in. Nor is a site's block on their commenting, a Twitch id and the site's name: deleting it would lift the block.
 
 **Not deleted**, because it isn't this service's data:
 

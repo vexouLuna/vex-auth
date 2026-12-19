@@ -22,6 +22,7 @@ Anyone, with or without an account, from the sites (/v2 only; a site needs a cli
   GET  /v2/likes/{site}           what you liked there
   PUT/DELETE /v2/likes/{site}/{item}, /v2/comments/{id}/like   like or unlike. Signed out, a cookie stands for
                                   the browser, and signing in moves its likes to the user
+  GET  /v2/comments/{site}        every comment there
   GET  /v2/comments/{site}/{item} the comments. POST {body} and DELETE /v2/comments/{id} need a sign-in
 
 Backends (registered clients, HTTP Basic with their id and secret):
@@ -31,6 +32,8 @@ Backends (registered clients, HTTP Basic with their id and secret):
   GET  /v1/users/{id}/moderated-channels   for clients registered with that scope
   GET  /v2/social/{site}                the counts of all the client's own site's items
   DELETE /v2/social/{site}/{item}       the item is gone: drop its likes and comments
+  DELETE /v2/social/{site}/comments/{id}          a moderator of the site removed it
+  PUT/DELETE /v2/social/{site}/blocks/{user id}   who can't comment there
 
 /v2/... has the same routes in the shape of .conventions/API.md: snake_case, UTC timestamps ending in Z,
 lists as {items, next_cursor}, problem details for errors and X-CSRF-Token on writes. /v1 is legacy and
@@ -98,6 +101,7 @@ from vex_auth.config import EXTRA_SCOPES, Client, Settings, origin_of
 from vex_auth.db import (
     audit,
     codes,
+    comment_blocks,
     comment_likes,
     comments,
     files,
@@ -479,10 +483,15 @@ class SocialOut(LikeOut):
 
 class CommentOut(LikeOut):
     id: int
+    item: str
     user: UserV2Out
     body: str = Field(description="Plain text")
     created_at: str = Field(description="ISO 8601 UTC")
     can_delete: bool = Field(description="Whether the caller may delete it")
+
+
+class RemovedOut(BaseModel):
+    item: str = Field(description="What the comment was on")
 
 
 class CommentPage(BaseModel):
@@ -1821,6 +1830,7 @@ def create_app(
     Site = Annotated[str, Depends(social_site)]  # noqa: N806
     Item = Annotated[str, Path(pattern=ITEM_PATTERN)]  # noqa: N806
     CommentId = Annotated[int, Path(ge=1, le=BIGINT_MAX)]  # noqa: N806
+    TwitchId = Annotated[str, Path(pattern=r"^[0-9]{1,20}$")]  # noqa: N806
     Limit = Annotated[int, Query(ge=1, le=PAGE_MAX, description=f"Entries per page (max {PAGE_MAX})")]  # noqa: N806
 
     def visitor_of(request: Request) -> bytes | None:
@@ -1949,6 +1959,40 @@ def create_app(
             await conn.execute(delete(table).where(table.c.site == site, table.c.item == item))
         return Response(status_code=204)
 
+    BACKEND_FAILS: dict[int | str, dict[str, Any]] = {401: PROBLEM, 403: PROBLEM, 422: PROBLEM}  # noqa: N806
+
+    @app.delete(
+        "/v2/social/{site}/comments/{comment_id}",
+        response_model=RemovedOut,
+        responses={**BACKEND_FAILS, 404: PROBLEM},
+        tags=["backend"],
+    )
+    async def social_comment_delete(site: str, comment_id: CommentId, client: Backend, conn: WriteConn) -> Response:
+        """Removed by one of the site's own moderators, whom the site's backend knows and keeps the log of."""
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
+        gone = delete(comments).where(comments.c.id == comment_id, comments.c.site == site).returning(comments.c.item)
+        item = await conn.scalar(gone)
+        if item is None:
+            raise Refused(404, "not_found")
+        return JSONResponse({"item": item})
+
+    @app.put("/v2/social/{site}/blocks/{user_id}", status_code=204, responses=BACKEND_FAILS, tags=["backend"])
+    async def social_block(site: str, user_id: TwitchId, client: Backend, conn: WriteConn) -> Response:
+        """They can't comment on the site any more. What they wrote stays."""
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
+        await conn.execute(pg_insert(comment_blocks).values(site=site, user_id=user_id).on_conflict_do_nothing())
+        return Response(status_code=204)
+
+    @app.delete("/v2/social/{site}/blocks/{user_id}", status_code=204, responses=BACKEND_FAILS, tags=["backend"])
+    async def social_unblock(site: str, user_id: TwitchId, client: Backend, conn: WriteConn) -> Response:
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
+        theirs = (comment_blocks.c.site == site, comment_blocks.c.user_id == user_id)
+        await conn.execute(delete(comment_blocks).where(*theirs))
+        return Response(status_code=204)
+
     @app.get(
         "/v2/social/{site}/{item}",
         response_model=SocialOut,
@@ -2011,6 +2055,7 @@ def create_app(
     def comment_json(row: Any, who_id: str | None) -> dict[str, Any]:
         return {
             "id": row.comment_id,
+            "item": row.item,
             "user": _user_v2(row),
             "body": row.body,
             "created_at": _utc(row.commented_at),
@@ -2025,11 +2070,40 @@ def create_app(
         return select(
             users,
             comments.c.id.label("comment_id"),
+            comments.c.item,
             comments.c.body,
             comments.c.created_at.label("commented_at"),
             select(func.count()).select_from(comment_likes).where(of_comment).scalar_subquery().label("like_count"),
             exists().where(of_comment, who.matches(comment_likes)).label("liked"),
         ).join(users, users.c.id == comments.c.user_id)
+
+    async def comments_page(
+        conn: AsyncConnection, who: Liker, limit: int, cursor: str | None, *where: ColumnElement[bool]
+    ) -> Response:
+        before = _decode_cursor(cursor)
+        stmt = comment_rows(who).where(*where)
+        if before:
+            stmt = stmt.where(comments.c.id < before[0])
+        rows = (await conn.execute(stmt.order_by(comments.c.id.desc()).limit(limit + 1))).all()
+        more, rows = len(rows) > limit, rows[:limit]
+        return JSONResponse(
+            {
+                "items": [comment_json(r, who.user_id) for r in rows],
+                "next_cursor": _encode_cursor([rows[-1].comment_id, ""]) if more else None,
+            }
+        )
+
+    @app.get("/v2/comments/{site}", response_model=CommentPage, responses={404: PROBLEM, 429: PROBLEM}, tags=["social"])
+    async def comments_of_site(
+        site: Site,
+        _: Public,
+        who: ReadLiker,
+        conn: ReadConn,
+        limit: Limit = PAGE_DEFAULT,
+        cursor: str | None = None,
+    ) -> Response:
+        """Every comment on the site, newest first."""
+        return await comments_page(conn, who, limit, cursor, comments.c.site == site)
 
     @app.get(
         "/v2/comments/{site}/{item}",
@@ -2047,18 +2121,7 @@ def create_app(
         cursor: str | None = None,
     ) -> Response:
         """Newest first."""
-        before = _decode_cursor(cursor)
-        stmt = comment_rows(who).where(comments.c.site == site, comments.c.item == item)
-        if before:
-            stmt = stmt.where(comments.c.id < before[0])
-        rows = (await conn.execute(stmt.order_by(comments.c.id.desc()).limit(limit + 1))).all()
-        more, rows = len(rows) > limit, rows[:limit]
-        return JSONResponse(
-            {
-                "items": [comment_json(r, who.user_id) for r in rows],
-                "next_cursor": _encode_cursor([rows[-1].comment_id, ""]) if more else None,
-            }
-        )
+        return await comments_page(conn, who, limit, cursor, comments.c.site == site, comments.c.item == item)
 
     @app.post(
         "/v2/comments/{site}/{item}",
@@ -2076,6 +2139,9 @@ def create_app(
     ) -> Response:
         if not comment_limit.allow(sess.user_id):
             raise Refused(429, "rate_limited")
+        blocked = select(comment_blocks).where(comment_blocks.c.site == site, comment_blocks.c.user_id == sess.user_id)
+        if (await conn.execute(blocked)).first():
+            raise Refused(403, "comments_blocked")
         new_id = await conn.scalar(
             insert(comments)
             .values(site=site, item=item, user_id=sess.user_id, body=body.body, created_at=clock())
