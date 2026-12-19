@@ -16,10 +16,12 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import (
     ARRAY,
     BigInteger,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     LargeBinary,
@@ -27,6 +29,7 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Table,
     Text,
+    UniqueConstraint,
     create_engine,
     text,
 )
@@ -152,6 +155,52 @@ files = Table(
     Column("data", LargeBinary, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Index("files_user_id", "user_id"),
+)
+
+# Likes and comments on a site's items (a photo, say). `site` and `item` are the site's own names for them; this
+# service doesn't know which items exist. A like belongs to a user, or to a browser without an account: `visitor`
+# is the hash of the id in its cookie.
+likes = Table(
+    "likes",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("site", Text, nullable=False),
+    Column("item", Text, nullable=False),
+    Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE")),
+    Column("visitor", LargeBinary),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("num_nonnulls(user_id, visitor) = 1", name="likes_one_liker"),
+    UniqueConstraint("site", "item", "user_id", name="likes_user"),
+    UniqueConstraint("site", "item", "visitor", name="likes_visitor"),
+    Index("likes_user_id", "user_id"),
+    Index("likes_by_visitor", "visitor"),
+)
+
+comments = Table(
+    "comments",
+    metadata,
+    Column("id", BigInteger, Identity(), primary_key=True),
+    Column("site", Text, nullable=False),
+    Column("item", Text, nullable=False),
+    Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("body", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Index("comments_site_item", "site", "item", "id"),
+    Index("comments_user_id", "user_id"),
+)
+
+comment_likes = Table(
+    "comment_likes",
+    metadata,
+    Column("comment_id", BigInteger, ForeignKey("comments.id", ondelete="CASCADE"), nullable=False),
+    Column("user_id", Text, ForeignKey("users.id", ondelete="CASCADE")),
+    Column("visitor", LargeBinary),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint("num_nonnulls(user_id, visitor) = 1", name="comment_likes_one_liker"),
+    UniqueConstraint("comment_id", "user_id", name="comment_likes_user"),
+    UniqueConstraint("comment_id", "visitor", name="comment_likes_visitor"),
+    Index("comment_likes_user_id", "user_id"),
+    Index("comment_likes_by_visitor", "visitor"),
 )
 
 audit = Table(

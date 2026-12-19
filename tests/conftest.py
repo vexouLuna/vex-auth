@@ -29,7 +29,8 @@ VODS_REDIRECT = "http://vods.test/admin/signin/callback"
 CLIENTS = (
     '[{"id":"dtp","secret":"dtp-secret","redirect_uris":["' + BOT_REDIRECT + '"],'
     '"scopes":["user:read:moderated_channels"]},'
-    '{"id":"vods-admin","secret":"vods-secret","redirect_uris":["' + VODS_REDIRECT + '"],"scopes":[]}]'
+    '{"id":"vods-admin","secret":"vods-secret","redirect_uris":["' + VODS_REDIRECT + '"],"scopes":[]},'
+    '{"id":"gallery","secret":"gallery-secret","redirect_uris":["http://cats.test/"],"scopes":[],"social_site":"cats"}]'
 )
 
 
@@ -133,6 +134,7 @@ class FakeTwitch:
 
 ALICE = Profile("100", "alice", "Alice", "https://img.test/alice.png", "#FF0000")
 BOB = Profile("200", "bob", "Bob", None, None)
+MODERATOR = Profile("300", "luna", "Luna", None, None)  # in make_settings' moderator_ids
 
 
 class Clock:
@@ -187,6 +189,7 @@ def make_settings(**kw: Any) -> Settings:
         "site_origins": f"{SITE}, http://other-site.test",
         "clients": CLIENTS,
         "cookie_secure": False,
+        "moderator_ids": "300",
     }
     base.update(kw)
     return Settings(_env_file=None, **base)  # type: ignore[call-arg]

@@ -96,6 +96,27 @@ route has a `/v2` twin that follows [`.conventions/API.md`](.conventions/API.md)
   `Cross-Origin-Resource-Policy: cross-origin`, cached as immutable. 300 a minute per address (429
   `rate_limited`), 404 `not_found` for an unknown id. CORS is unchanged (the site origins): the overlays
   are pages on vexoul.net, and `<img>`/`<audio>` need no CORS.
+- **Likes and comments** (`/v2` only) belong to a `site` and an `item`, both named by the site (`cats`, `42`); this
+  service doesn't know which items exist. Only a site that some client in `auth_clients` has as its
+  `social_site` has any; another is 404. An item matches `^[A-Za-z0-9_.:-]{1,100}$`.
+
+  | Endpoint | For | What |
+  |---|---|---|
+  | `GET /v2/social/{site}/{item}` | anyone | `{likes, liked, comments}` |
+  | `GET /v2/likes/{site}[?limit=&cursor=]` | anyone | what the caller liked there: `{items: [{item, created_at}], next_cursor}` |
+  | `PUT` / `DELETE /v2/likes/{site}/{item}` | anyone | like, unlike; answers `{likes, liked}` |
+  | `GET /v2/comments/{site}/{item}[?limit=&cursor=]` | anyone | newest first: `{id, user, body, created_at, likes, liked, can_delete}` |
+  | `POST /v2/comments/{site}/{item}` | signed in | `{body}`, plain text, 1 to 500 characters, 5 a minute |
+  | `DELETE /v2/comments/{id}` | signed in | the author's own, or any for a moderator (`AUTH_MODERATOR_IDS`) |
+  | `PUT` / `DELETE /v2/comments/{id}/like` | anyone | like, unlike a comment; answers `{likes, liked}` |
+  | `GET /v2/social/{site}[?limit=&cursor=]` | the site's backend | `{items: [{item, likes, comments}], next_cursor}` for every item with any |
+  | `DELETE /v2/social/{site}/{item}` | the site's backend | the item is gone: drops its likes and comments |
+
+  **Likes need no account.** The first one gives the browser a random id in an HttpOnly cookie, of which only a
+  hash is stored. Signing in moves that browser's likes to the user, counted once, and removes the cookie.
+  Clearing cookies allows another like, so the number isn't exact; an address may make 30 likes a minute without
+  an account, and start 30 new browsers an hour. With no session there is no CSRF token, so a like must come
+  from a page on one of the site origins (403 `origin_not_allowed` otherwise).
 - **Writes** send the session's `csrf` as `X-CSRF-Token`.
 - **Errors** are `application/problem+json`: `{type, title, status, code, detail?, request_id}`. `code`
   is the same stable code `/v1` sends as `error` (`signed_out`, `csrf`, `scope_missing`, ...). A body
@@ -134,11 +155,14 @@ Interactive docs are at `/docs` and the OpenAPI spec at `/openapi.json`. Errors 
    undecryptable`) and the logs.
 2. Rewrites the user's audit rows: their Twitch id becomes one random `anon-<hex>` code (so the rows still
    read as one actor), the IP address is removed, and so is the login from the details.
-3. Deletes the user. That takes their Twitch tokens, every session (on every device), one-time codes and
-   watch progress with it.
+3. Deletes the user. That takes their Twitch tokens, every session (on every device), one-time codes,
+   watch progress, presets, files, likes and comments with it.
 
 The backends find out through `GET /v1/sessions/{sid}`, which now answers `200 {"active": false}`: the VOD archive's admin
 drops its session at its next check (at most a minute later); the bot's admin checks the same way.
+
+**Not deleted**, because nothing ties it to the user: likes a browser made while signed out and never claimed by
+signing in.
 
 **Not deleted**, because it isn't this service's data:
 

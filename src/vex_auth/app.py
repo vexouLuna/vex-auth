@@ -17,11 +17,20 @@ Anyone, with no sign-in (an OBS browser source has only its link), rate-limited 
   GET  /v2/public/presets/{public_id}   one preset's kind and value
   GET  /v2/public/files/{id}            one uploaded file's bytes
 
+Anyone, with or without an account, from the sites (/v2 only; a site needs a client with that `social_site`):
+  GET  /v2/social/{site}/{item}   an item's likes and comment count, and whether you liked it
+  GET  /v2/likes/{site}           what you liked there
+  PUT/DELETE /v2/likes/{site}/{item}, /v2/comments/{id}/like   like or unlike. Signed out, a cookie stands for
+                                  the browser, and signing in moves its likes to the user
+  GET  /v2/comments/{site}/{item} the comments. POST {body} and DELETE /v2/comments/{id} need a sign-in
+
 Backends (registered clients, HTTP Basic with their id and secret):
   GET  /authorize?client_id&redirect_uri&state[&scope]   a one-time code; straight back when already signed in
   POST /v1/token                        {code, redirect_uri} → {user, sid, expiresAt}
   GET  /v1/sessions/{sid}               is that session still alive (how sign out everywhere reaches them)
   GET  /v1/users/{id}/moderated-channels   for clients registered with that scope
+  GET  /v2/social/{site}                the counts of all the client's own site's items
+  DELETE /v2/social/{site}/{item}       the item is gone: drop its likes and comments
 
 /v2/... has the same routes in the shape of .conventions/API.md: snake_case, UTC timestamps ending in Z,
 lists as {items, next_cursor}, problem details for errors and X-CSRF-Token on writes. /v1 is legacy and
@@ -40,6 +49,7 @@ import json
 import re
 import secrets
 import time
+import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -57,13 +67,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy import (
+    ColumnElement,
     Result,
     Row,
+    Select,
+    Table,
     Text,
     and_,
     case,
     delete,
     exists,
+    false,
     func,
     insert,
     literal,
@@ -71,6 +85,7 @@ from sqlalchemy import (
     or_,
     select,
     text,
+    union_all,
     update,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -83,7 +98,10 @@ from vex_auth.config import EXTRA_SCOPES, Client, Settings, origin_of
 from vex_auth.db import (
     audit,
     codes,
+    comment_likes,
+    comments,
     files,
+    likes,
     login_states,
     presets,
     progress,
@@ -126,6 +144,10 @@ FILES_TOTAL_MAX = 50 * 1024 * 1024  # bytes per user, all files together
 FILES_MAX = 200  # per user
 FILE_NAME_MAX = 120  # characters
 PUBLIC_ID_PATTERN = r"^[A-Za-z0-9_-]{16,64}$"
+ITEM_PATTERN = VOD_ID_PATTERN  # what a site calls one of its things in likes and comments
+COMMENT_MAX = 500  # characters, after tidying
+VISITOR_TTL = timedelta(days=400)  # the longest a browser keeps a cookie
+BIGINT_MAX = 2**63 - 1
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 INVALID = "The request did not validate."
 HOME_URL = "https://vexoul.net"  # where an error page sends someone it can't place
@@ -193,6 +215,25 @@ class Session:
     user_id: str
     csrf: str
     expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Liker:
+    """Whose like it is: a user's, a browser's without an account, or (falsy) nobody's yet."""
+
+    user_id: str | None = None
+    visitor: bytes | None = None
+
+    def __bool__(self) -> bool:
+        return self.user_id is not None or self.visitor is not None
+
+    def values(self) -> dict[str, Any]:
+        return {"user_id": self.user_id, "visitor": self.visitor}
+
+    def matches(self, table: Table) -> ColumnElement[bool]:
+        if self.user_id is not None:
+            return table.c.user_id == self.user_id
+        return table.c.visitor == self.visitor if self.visitor is not None else false()
 
 
 # Milliseconds; 9999-12-31, past which datetime.fromtimestamp fails and /v2/progress would 500.
@@ -404,6 +445,72 @@ class ChannelsPage(BaseModel):
     next_cursor: None = None
 
 
+class CommentIn(V2In):
+    body: str
+
+    @field_validator("body")
+    @classmethod
+    def _tidy(cls, value: str) -> str:
+        value.encode()  # a lone surrogate, which the database can't store, is a ValueError
+        # Control characters, and the direction overrides that can garble the text around a comment. Not every
+        # "format" character: joiners hold emoji like the black cat together.
+        kept = (
+            ch
+            for ch in value.replace("\r\n", "\n")
+            if ch == "\n"
+            or not (unicodedata.category(ch) == "Cc" or ch in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+        )
+        value = re.sub(r"\n{3,}", "\n\n", "".join(kept)).strip()
+        if not any(ch.isprintable() and not ch.isspace() for ch in value):
+            raise ValueError("the comment is empty")
+        if len(value) > COMMENT_MAX:
+            raise ValueError(f"a comment may be at most {COMMENT_MAX} characters")
+        return value
+
+
+class LikeOut(BaseModel):
+    likes: int
+    liked: bool = Field(description="By the user, or by this browser when signed out")
+
+
+class SocialOut(LikeOut):
+    comments: int
+
+
+class CommentOut(LikeOut):
+    id: int
+    user: UserV2Out
+    body: str = Field(description="Plain text")
+    created_at: str = Field(description="ISO 8601 UTC")
+    can_delete: bool = Field(description="Whether the caller may delete it")
+
+
+class CommentPage(BaseModel):
+    items: list[CommentOut]
+    next_cursor: str | None
+
+
+class MyLike(BaseModel):
+    item: str
+    created_at: str = Field(description="ISO 8601 UTC")
+
+
+class MyLikesPage(BaseModel):
+    items: list[MyLike]
+    next_cursor: str | None
+
+
+class ItemCounts(BaseModel):
+    item: str
+    likes: int
+    comments: int
+
+
+class CountsPage(BaseModel):
+    items: list[ItemCounts]
+    next_cursor: str | None
+
+
 FAIL = {"model": ErrorOut}
 PROBLEM = {"model": ProblemOut, "content": {"application/problem+json": {}}}
 
@@ -497,14 +604,22 @@ class Refused(Exception):
 
 
 def _decode_cursor(value: str | None) -> tuple[int, str] | None:
-    """A /v2 progress cursor: [updated_at in epoch ms, vod id] of the last entry sent."""
+    """A /v2 cursor, the sort key of the last entry sent: [a whole number, a string]. For progress, [updated_at in
+    epoch ms, vod id]; for likes and comments, [row id, ""]; for a site's counts, [0, item]."""
     if not value:
         return None
     try:
         key = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
     except (binascii.Error, ValueError):
         key = None
-    if not (isinstance(key, list) and len(key) == 2 and type(key[0]) is int and isinstance(key[1], str)):
+    if not (
+        isinstance(key, list)
+        and len(key) == 2
+        and type(key[0]) is int
+        and abs(key[0]) <= BIGINT_MAX
+        and isinstance(key[1], str)
+        and "\x00" not in key[1]
+    ):
         raise Refused(400, "bad_cursor", message="The cursor is not one this API issued.")
     return key[0], key[1]
 
@@ -546,6 +661,7 @@ forget_body = json_body(ForgetIn, 400, "invalid_request")
 progress_v2_body = json_body(ProgressV2In, 422, "invalid")  # /v2 only: always answered as `invalid`
 merge_v2_body = json_body(ProgressV2Merge, 422, "invalid")
 preset_body = json_body(PresetIn, 422, "invalid")
+comment_body = json_body(CommentIn, 422, "invalid")
 
 PresetKind = Annotated[str, Path(pattern=PRESET_KIND_PATTERN)]
 
@@ -667,6 +783,7 @@ def create_app(
     # __Host- makes the browser insist on Secure, path=/ and no Domain: the cookie can't leak to or be
     # planted from a sibling host. Plain http in development can't have it.
     session_cookie = "__Host-vxa_session" if secure else "vxa_session"
+    visitor_cookie = "__Host-vxa_visitor" if secure else "vxa_visitor"  # likes without an account
 
     def state_cookie(state: str) -> str:
         # One cookie per sign-in, so two started in one browser (two tabs, /login then /authorize) don't
@@ -679,6 +796,12 @@ def create_app(
     write_limit = Limiter(240, 60)
     upload_limit = Limiter(30, 60)  # per user: each upload is up to FILE_MAX bytes into the database
     public_limit = Limiter(300, 60)  # per address, for /v2/public/*
+    comment_limit = Limiter(5, 60)  # per user
+    # Likes without an account, per address. Clearing the cookie allows another like, so how many new browsers
+    # an address may be is what bounds faking; phones on one carrier share addresses, so not too few.
+    # shortcut: no cap on how many items one browser likes, add one if the table ever fills with junk
+    visitor_like_limit = Limiter(30, 60)
+    new_visitor_limit = Limiter(30, 3600)
     last_cleanup: datetime | None = None
 
     @asynccontextmanager
@@ -1145,6 +1268,7 @@ def create_app(
 
         async with db.begin() as conn:
             replaced = await store_user(conn, profile, token)
+            await claim_likes(conn, request, profile.id)
             if old := await current_session(conn, request):  # this browser's previous sign-in ends here
                 await conn.execute(update(sessions).where(sessions.c.id == old.id).values(revoked_at=clock()))
             sess, cookie = await new_session(conn, profile.id)
@@ -1158,6 +1282,7 @@ def create_app(
         await revoke_tokens(profile.id, replaced)
         resp = RedirectResponse(url, status_code=302)
         resp.delete_cookie(state_cookie(state), path="/callback")
+        resp.delete_cookie(visitor_cookie, path="/", secure=secure, httponly=True, samesite="lax")  # claimed above
         set_session_cookie(resp, cookie, sess.expires_at)
         return resp
 
@@ -1683,6 +1808,325 @@ def create_app(
                 "Cache-Control": "public, max-age=31536000, immutable",  # a file never changes under its id
             },
         )
+
+    # ── likes and comments ─────────────────────────────────────────────────────
+    # /v2 only. A site names its items; only a site some registered client has as its `social_site` has any.
+    # Anyone reads. Liking needs no account (the browser gets an id in a cookie); commenting does.
+
+    async def social_site(site: str) -> str:
+        if site not in settings.social_sites:
+            raise Refused(404, "not_found")
+        return site
+
+    Site = Annotated[str, Depends(social_site)]  # noqa: N806
+    Item = Annotated[str, Path(pattern=ITEM_PATTERN)]  # noqa: N806
+    CommentId = Annotated[int, Path(ge=1, le=BIGINT_MAX)]  # noqa: N806
+    Limit = Annotated[int, Query(ge=1, le=PAGE_MAX, description=f"Entries per page (max {PAGE_MAX})")]  # noqa: N806
+
+    def visitor_of(request: Request) -> bytes | None:
+        """The hash stored for this browser's visitor cookie; None without one this service issued."""
+        try:
+            return hashlib.sha256(fernet.decrypt(request.cookies.get(visitor_cookie, ""))).digest()
+        except InvalidToken:
+            return None
+
+    async def reading_liker(request: Request, conn: ReadConn) -> Liker:
+        sess = await current_session(conn, request)
+        return Liker(user_id=sess.user_id) if sess else Liker(visitor=visitor_of(request))
+
+    async def writing_liker(request: Request, conn: WriteConn) -> Liker:
+        """Who a like is from: the signed-in user, with their CSRF token, or this browser. A browser has no
+        token to show, so its request must come from a page of one of the sites."""
+        if request.headers.get("origin") not in settings.origins:
+            raise Refused(403, "origin_not_allowed")
+        sess = await current_session(conn, request)
+        if sess is not None:
+            check_csrf(request, sess)
+            if not write_limit.allow(sess.user_id):
+                raise Refused(429, "rate_limited")
+            return Liker(user_id=sess.user_id)
+        if not visitor_like_limit.allow(ip_of(request)):
+            raise Refused(429, "rate_limited")
+        return Liker(visitor=visitor_of(request))
+
+    ReadLiker = Annotated[Liker, Depends(reading_liker)]  # noqa: N806
+    WriteLiker = Annotated[Liker, Depends(writing_liker)]  # noqa: N806
+
+    def new_visitor(request: Request) -> tuple[Liker, str]:
+        """A browser's first like: an id for it, and the cookie that carries it."""
+        if not new_visitor_limit.allow(ip_of(request)):
+            raise Refused(429, "rate_limited")
+        value = secrets.token_bytes(16)
+        return Liker(visitor=hashlib.sha256(value).digest()), fernet.encrypt(value).decode()
+
+    def like_state(body: dict[str, Any], cookie: str | None) -> Response:
+        resp = JSONResponse(body)
+        if cookie:
+            resp.set_cookie(
+                visitor_cookie,
+                cookie,
+                max_age=int(VISITOR_TTL.total_seconds()),
+                path="/",
+                httponly=True,
+                secure=secure,
+                samesite="lax",
+            )
+        return resp
+
+    async def claim_likes(conn: AsyncConnection, request: Request, user_id: str) -> None:
+        """Signing in: what this browser liked without an account becomes the user's, counted once."""
+        visitor = visitor_of(request)
+        if visitor is None:
+            return
+        for table, target in ((likes, [likes.c.site, likes.c.item]), (comment_likes, [comment_likes.c.comment_id])):
+            mine = select(*target, literal(user_id, Text), table.c.created_at).where(table.c.visitor == visitor)
+            await conn.execute(
+                pg_insert(table)
+                .from_select([*(c.name for c in target), "user_id", "created_at"], mine)
+                .on_conflict_do_nothing()
+            )
+            await conn.execute(delete(table).where(table.c.visitor == visitor))
+
+    async def item_likes(conn: AsyncConnection, site: str, item: str, who: Liker) -> dict[str, Any]:
+        row = (
+            await conn.execute(
+                select(func.count(), func.coalesce(func.bool_or(who.matches(likes)), False)).where(
+                    likes.c.site == site, likes.c.item == item
+                )
+            )
+        ).one()
+        return {"likes": row[0], "liked": row[1]}
+
+    async def comment_like_state(conn: AsyncConnection, comment_id: int, who: Liker) -> dict[str, Any]:
+        row = (
+            await conn.execute(
+                select(func.count(), func.coalesce(func.bool_or(who.matches(comment_likes)), False)).where(
+                    comment_likes.c.comment_id == comment_id
+                )
+            )
+        ).one()
+        return {"likes": row[0], "liked": row[1]}
+
+    @app.get("/v2/social/{site}", response_model=CountsPage, responses={401: PROBLEM, 403: PROBLEM}, tags=["backend"])
+    async def social_counts(
+        site: str, client: Backend, conn: ReadConn, limit: Limit = PAGE_DEFAULT, cursor: str | None = None
+    ) -> Response:
+        """The counts of every item that has any, by item, for the site's own backend to sort by."""
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
+        after = _decode_cursor(cursor)
+        rows_of = [
+            select(
+                table.c.item,
+                literal(int(table is likes)).label("likes"),
+                literal(int(table is comments)).label("comments"),
+            ).where(table.c.site == site, *([table.c.item > after[1]] if after else []))
+            for table in (likes, comments)
+        ]
+        both = union_all(*rows_of).subquery()
+        rows = (
+            await conn.execute(
+                select(both.c.item, func.sum(both.c.likes), func.sum(both.c.comments))
+                .group_by(both.c.item)
+                .order_by(both.c.item)
+                .limit(limit + 1)
+            )
+        ).all()
+        more, rows = len(rows) > limit, rows[:limit]
+        return JSONResponse(
+            {
+                "items": [{"item": r[0], "likes": int(r[1]), "comments": int(r[2])} for r in rows],
+                "next_cursor": _encode_cursor([0, rows[-1][0]]) if more else None,
+            }
+        )
+
+    @app.delete("/v2/social/{site}/{item}", status_code=204, responses={401: PROBLEM, 403: PROBLEM}, tags=["backend"])
+    async def social_clear(site: str, item: Item, client: Backend, conn: WriteConn) -> Response:
+        """The site's backend deleted the item: its likes and comments go too."""
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
+        for table in (likes, comments):
+            await conn.execute(delete(table).where(table.c.site == site, table.c.item == item))
+        return Response(status_code=204)
+
+    @app.get(
+        "/v2/social/{site}/{item}",
+        response_model=SocialOut,
+        responses={404: PROBLEM, 422: PROBLEM, 429: PROBLEM},
+        tags=["social"],
+    )
+    async def social_item(site: Site, item: Item, _: Public, who: ReadLiker, conn: ReadConn) -> Response:
+        state = await item_likes(conn, site, item, who)
+        written = await conn.scalar(
+            select(func.count()).select_from(comments).where(comments.c.site == site, comments.c.item == item)
+        )
+        return JSONResponse({**state, "comments": written or 0})
+
+    @app.get("/v2/likes/{site}", response_model=MyLikesPage, responses={404: PROBLEM, 429: PROBLEM}, tags=["social"])
+    async def my_likes(
+        site: Site,
+        _: Public,
+        who: ReadLiker,
+        conn: ReadConn,
+        limit: Limit = PAGE_DEFAULT,
+        cursor: str | None = None,
+    ) -> Response:
+        """What the user, or this browser without an account, liked there; newest first."""
+        before = _decode_cursor(cursor)
+        stmt = select(likes).where(likes.c.site == site, who.matches(likes))
+        if before:
+            stmt = stmt.where(likes.c.id < before[0])
+        rows = (await conn.execute(stmt.order_by(likes.c.id.desc()).limit(limit + 1))).all()
+        more, rows = len(rows) > limit, rows[:limit]
+        return JSONResponse(
+            {
+                "items": [{"item": r.item, "created_at": _utc(r.created_at)} for r in rows],
+                "next_cursor": _encode_cursor([rows[-1].id, ""]) if more else None,
+            }
+        )
+
+    LIKE_FAILS: dict[int | str, dict[str, Any]] = {  # noqa: N806
+        403: PROBLEM,
+        404: PROBLEM,
+        422: PROBLEM,
+        429: PROBLEM,
+    }
+
+    @app.put("/v2/likes/{site}/{item}", response_model=LikeOut, responses=LIKE_FAILS, tags=["social"])
+    async def like(site: Site, item: Item, request: Request, who: WriteLiker, conn: WriteConn) -> Response:
+        """Likes the item; liking it again changes nothing."""
+        cookie = None
+        if not who:
+            who, cookie = new_visitor(request)
+        await conn.execute(
+            pg_insert(likes).values(site=site, item=item, created_at=clock(), **who.values()).on_conflict_do_nothing()
+        )
+        return like_state(await item_likes(conn, site, item, who), cookie)
+
+    @app.delete("/v2/likes/{site}/{item}", response_model=LikeOut, responses=LIKE_FAILS, tags=["social"])
+    async def unlike(site: Site, item: Item, who: WriteLiker, conn: WriteConn) -> Response:
+        await conn.execute(delete(likes).where(likes.c.site == site, likes.c.item == item, who.matches(likes)))
+        return like_state(await item_likes(conn, site, item, who), None)
+
+    def comment_json(row: Any, who_id: str | None) -> dict[str, Any]:
+        return {
+            "id": row.comment_id,
+            "user": _user_v2(row),
+            "body": row.body,
+            "created_at": _utc(row.commented_at),
+            "likes": row.like_count,
+            "liked": row.liked,
+            "can_delete": who_id is not None and (who_id == row.id or who_id in settings.moderators),
+        }
+
+    def comment_rows(who: Liker) -> Select[Any]:
+        """Comments with their author and likes; `id` is the author's."""
+        of_comment = comment_likes.c.comment_id == comments.c.id
+        return select(
+            users,
+            comments.c.id.label("comment_id"),
+            comments.c.body,
+            comments.c.created_at.label("commented_at"),
+            select(func.count()).select_from(comment_likes).where(of_comment).scalar_subquery().label("like_count"),
+            exists().where(of_comment, who.matches(comment_likes)).label("liked"),
+        ).join(users, users.c.id == comments.c.user_id)
+
+    @app.get(
+        "/v2/comments/{site}/{item}",
+        response_model=CommentPage,
+        responses={404: PROBLEM, 422: PROBLEM, 429: PROBLEM},
+        tags=["social"],
+    )
+    async def comments_index(
+        site: Site,
+        item: Item,
+        _: Public,
+        who: ReadLiker,
+        conn: ReadConn,
+        limit: Limit = PAGE_DEFAULT,
+        cursor: str | None = None,
+    ) -> Response:
+        """Newest first."""
+        before = _decode_cursor(cursor)
+        stmt = comment_rows(who).where(comments.c.site == site, comments.c.item == item)
+        if before:
+            stmt = stmt.where(comments.c.id < before[0])
+        rows = (await conn.execute(stmt.order_by(comments.c.id.desc()).limit(limit + 1))).all()
+        more, rows = len(rows) > limit, rows[:limit]
+        return JSONResponse(
+            {
+                "items": [comment_json(r, who.user_id) for r in rows],
+                "next_cursor": _encode_cursor([rows[-1].comment_id, ""]) if more else None,
+            }
+        )
+
+    @app.post(
+        "/v2/comments/{site}/{item}",
+        status_code=201,
+        response_model=CommentOut,
+        responses={401: PROBLEM, 403: PROBLEM, 404: PROBLEM, 422: PROBLEM, 429: PROBLEM},
+        tags=["social"],
+    )
+    async def comments_post(
+        site: Site,
+        item: Item,
+        body: Annotated[CommentIn, Depends(comment_body)],
+        sess: WriteSession,
+        conn: WriteConn,
+    ) -> Response:
+        if not comment_limit.allow(sess.user_id):
+            raise Refused(429, "rate_limited")
+        new_id = await conn.scalar(
+            insert(comments)
+            .values(site=site, item=item, user_id=sess.user_id, body=body.body, created_at=clock())
+            .returning(comments.c.id)
+        )
+        row = (await conn.execute(comment_rows(Liker(user_id=sess.user_id)).where(comments.c.id == new_id))).one()
+        return JSONResponse(comment_json(row, sess.user_id), status_code=201)
+
+    @app.delete(
+        "/v2/comments/{comment_id}",
+        status_code=204,
+        responses={401: PROBLEM, 403: PROBLEM, 404: PROBLEM, 422: PROBLEM},
+        tags=["social"],
+    )
+    async def comments_delete(comment_id: CommentId, request: Request, sess: WriteSession, conn: WriteConn) -> Response:
+        """The author's own, or any for a moderator (AUTH_MODERATOR_IDS)."""
+        author = await conn.scalar(select(comments.c.user_id).where(comments.c.id == comment_id))
+        if author is None:
+            raise Refused(404, "not_found")
+        if author != sess.user_id:
+            if sess.user_id not in settings.moderators:
+                raise Refused(403, "forbidden")
+            # No author here: "forget me" couldn't find it in the detail.
+            await record(conn, "comment.deleted", request, user_id=sess.user_id, comment_id=comment_id)
+        await conn.execute(delete(comments).where(comments.c.id == comment_id))
+        return Response(status_code=204)
+
+    @app.put("/v2/comments/{comment_id}/like", response_model=LikeOut, responses=LIKE_FAILS, tags=["social"])
+    async def comment_like(comment_id: CommentId, request: Request, who: WriteLiker, conn: WriteConn) -> Response:
+        # Locked against a delete until the like is in.
+        found = await conn.scalar(
+            select(comments.c.id).where(comments.c.id == comment_id).with_for_update(read=True, key_share=True)
+        )
+        if found is None:
+            raise Refused(404, "not_found")
+        cookie = None
+        if not who:
+            who, cookie = new_visitor(request)
+        await conn.execute(
+            pg_insert(comment_likes)
+            .values(comment_id=comment_id, created_at=clock(), **who.values())
+            .on_conflict_do_nothing()
+        )
+        return like_state(await comment_like_state(conn, comment_id, who), cookie)
+
+    @app.delete("/v2/comments/{comment_id}/like", response_model=LikeOut, responses=LIKE_FAILS, tags=["social"])
+    async def comment_unlike(comment_id: CommentId, who: WriteLiker, conn: WriteConn) -> Response:
+        await conn.execute(
+            delete(comment_likes).where(comment_likes.c.comment_id == comment_id, who.matches(comment_likes))
+        )
+        return like_state(await comment_like_state(conn, comment_id, who), None)
 
     # ── backends ───────────────────────────────────────────────────────────────
 
