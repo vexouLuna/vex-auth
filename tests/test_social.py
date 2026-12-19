@@ -99,6 +99,7 @@ async def test_comments(h: Harness) -> None:
     assert made.status_code == 201
     assert made.json() == {
         "id": made.json()["id"],
+        "item": "1",
         "user": {
             "id": ALICE.id,
             "login": "alice",
@@ -200,3 +201,27 @@ async def test_bad_cursor(h: Harness) -> None:
     assert code(await h.http.get(COMMENTS, params={"cursor": "nonsense"})) == (400, "bad_cursor")
     huge = "WzEwMDAwMDAwMDAwMDAwMDAwMDAwMDAsIiJd"  # [10^22, ""]: past what the column holds
     assert code(await h.http.get(COMMENTS, params={"cursor": huge})) == (400, "bad_cursor")
+
+
+async def test_the_site_moderates(h: Harness) -> None:
+    hd = await signed_in(h)
+    first = (await h.http.post(COMMENTS, headers=hd, json={"body": "one"})).json()["id"]
+    await h.http.post("/v2/comments/cats/2", headers=hd, json={"body": "two"})
+    seen = (await h.http.get("/v2/comments/cats")).json()["items"]
+    assert [(c["item"], c["body"]) for c in seen] == [("2", "two"), ("1", "one")]
+
+    block, comment = f"/v2/social/cats/blocks/{ALICE.id}", f"/v2/social/cats/comments/{first}"
+    for method, path in (("PUT", block), ("DELETE", block), ("DELETE", comment)):
+        assert code(await h.http.request(method, path, headers=hd)) == (401, "invalid_client")  # only the backend
+        other_site = path.replace("cats", "dogs")
+        assert code(await h.http.request(method, other_site, auth=GALLERY)) == (403, "site_not_allowed")
+
+    gone = await h.http.delete(comment, auth=GALLERY)
+    assert (gone.status_code, gone.json()) == (200, {"item": "1"})
+    assert code(await h.http.delete(comment, auth=GALLERY)) == (404, "not_found")
+
+    for _ in range(2):
+        assert (await h.http.put(block, auth=GALLERY)).status_code == 204
+    assert code(await h.http.post(COMMENTS, headers=hd, json={"body": "x"})) == (403, "comments_blocked")
+    assert (await h.http.delete(block, auth=GALLERY)).status_code == 204
+    assert (await h.http.post(COMMENTS, headers=hd, json={"body": "x"})).status_code == 201

@@ -203,6 +203,15 @@ comment_likes = Table(
     Index("comment_likes_by_visitor", "visitor"),
 )
 
+# Who a site doesn't let comment. Not tied to `users`: a block outlives "forget me", or that would lift it.
+comment_blocks = Table(
+    "comment_blocks",
+    metadata,
+    Column("site", Text, nullable=False),
+    Column("user_id", Text, nullable=False),
+    PrimaryKeyConstraint("site", "user_id"),
+)
+
 audit = Table(
     "audit",
     metadata,
