@@ -33,6 +33,9 @@ class Client:
     # The first registered redirect URI. A code minted by `POST /v1/codes` carries it, since no redirect
     # names one, and the backend sends it to `/v1/token` like any other.
     default_redirect_uri: str
+    # The site whose likes and comments this backend reads in bulk and clears (`/v2/social/{site}`). Only a site
+    # some client names can have any.
+    social_site: str | None = None
 
 
 def origin_of(url: str) -> str | None:
@@ -77,7 +80,9 @@ class Settings(BaseSettings):
     site_origins: str = "http://localhost:5173"
     # Where an error page's "Back to" link goes when the failed sign-in doesn't say which site started it.
     home_url: str = "https://vexoul.net"
-    # The backends, as a JSON list of {id, secret, redirect_uris, scopes}. Either inline or in a file
+    # Comma-separated Twitch user ids that may delete anyone's comment.
+    moderator_ids: str = ""
+    # The backends, as a JSON list of {id, secret, redirect_uris, scopes, [social_site]}. Either inline or in a file
     # (a mounted secret); the file wins when both are set.
     clients: SecretStr = SecretStr("[]")
     clients_file: Path | None = None
@@ -111,8 +116,17 @@ class Settings(BaseSettings):
                 redirect_uris=frozenset(uris),
                 scopes=scopes,
                 default_redirect_uri=uris[0],
+                social_site=entry.get("social_site"),
             )
         return out
+
+    @cached_property
+    def moderators(self) -> frozenset[str]:
+        return frozenset(i.strip() for i in self.moderator_ids.split(",") if i.strip())
+
+    @cached_property
+    def social_sites(self) -> frozenset[str]:
+        return frozenset(c.social_site for c in self.client_map.values() if c.social_site)
 
     @property
     def callback_url(self) -> str:
