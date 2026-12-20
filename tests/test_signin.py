@@ -383,7 +383,7 @@ async def test_readyz_is_503_without_the_database() -> None:
 async def test_failures_in_the_browser_are_a_page_with_a_way_back(h: Harness) -> None:
     resp = await h.http.get("/login", params={"return": "https://evil.example/x"})
     assert resp.status_code == 400 and resp.headers["content-type"].startswith("text/html")
-    assert 'href="https://vexoul.net"' in resp.text
+    assert 'href="http://site.test"' in resp.text
     resp = await h.http.get("/callback", params={"state": "unknown"})
     assert resp.status_code == 400 and "<h1>This sign-in has expired</h1>" in resp.text
 

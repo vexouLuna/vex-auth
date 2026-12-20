@@ -113,13 +113,26 @@ route has a `/v2` twin that follows [`.conventions/API.md`](.conventions/API.md)
   | `GET /v2/social/{site}[?limit=&cursor=]` | the site's backend | `{items: [{item, likes, comments}], next_cursor}` for every item with any |
   | `DELETE /v2/social/{site}/{item}` | the site's backend | the item is gone: drops its likes and comments |
   | `DELETE /v2/social/{site}/comments/{id}` | the site's backend | removed by a moderator of the site; answers `{item}` |
-  | `PUT` / `DELETE /v2/social/{site}/blocks/{twitch id}` | the site's backend | they can't comment there, or can again. What they wrote stays |
 
   **Likes need no account.** The first one gives the browser a random id in an HttpOnly cookie, of which only a
   hash is stored. Signing in moves that browser's likes to the user, counted once, and removes the cookie.
   Clearing cookies allows another like, so the number isn't exact; an address may make 30 likes a minute without
   an account, and start 30 new browsers an hour. With no session there is no CSRF token, so a like must come
   from a page on one of the site origins (403 `origin_not_allowed` otherwise).
+- **Permissions** (`/v2` only): who may do what on every backend, by Twitch id, kept here so one page can show and
+  change all of it. A backend still decides for itself what each permission allows. Its admins come from its own
+  settings: it reports them, and nothing here changes them.
+
+  | Endpoint | For | What |
+  |---|---|---|
+  | `PUT /v2/service` | a backend, at every start | `{permissions: [{id, label}], admins: [twitch id], people?}`. `people`, `[{id, login, permissions}]`, is what it kept itself before; it counts the first time only |
+  | `GET /v2/service/people` | a backend | `{items: [{id, login, display_name, permissions, comment}]}`: everyone who may do more than others there, or may not comment. 404 before its first `PUT /v2/service` |
+  | `PUT /v2/service/people/{twitch id}` | a backend | `{login, permissions?, comment, by}`, a change made there by `by`. Without `permissions` those stay as they are |
+  | `GET /v2/permissions` | `AUTH_ADMIN_IDS`, from `AUTH_HOME_URL`'s origin only | every service with its permissions, admins and people |
+  | `PUT /v2/permissions/{service}/{twitch id}` | the same | `{login, permissions, comment}`; all of it is set at once. 403 `is_admin` for one of the service's admins |
+  | `GET /v2/permissions/log[?limit=&cursor=]` | the same | every change, newest first: `{id, at, by, person, service, before, after}` |
+
+  `/v2/me` has `admin`, for showing the link to the page.
 - **Writes** send the session's `csrf` as `X-CSRF-Token`.
 - **Errors** are `application/problem+json`: `{type, title, status, code, detail?, request_id}`. `code`
   is the same stable code `/v1` sends as `error` (`signed_out`, `csrf`, `scope_missing`, ...). A body

@@ -210,18 +210,10 @@ async def test_the_site_moderates(h: Harness) -> None:
     seen = (await h.http.get("/v2/comments/cats")).json()["items"]
     assert [(c["item"], c["body"]) for c in seen] == [("2", "two"), ("1", "one")]
 
-    block, comment = f"/v2/social/cats/blocks/{ALICE.id}", f"/v2/social/cats/comments/{first}"
-    for method, path in (("PUT", block), ("DELETE", block), ("DELETE", comment)):
-        assert code(await h.http.request(method, path, headers=hd)) == (401, "invalid_client")  # only the backend
-        other_site = path.replace("cats", "dogs")
-        assert code(await h.http.request(method, other_site, auth=GALLERY)) == (403, "site_not_allowed")
+    comment = f"/v2/social/cats/comments/{first}"
+    assert code(await h.http.delete(comment, headers=hd)) == (401, "invalid_client")  # only the backend
+    assert code(await h.http.delete(comment.replace("cats", "dogs"), auth=GALLERY)) == (403, "site_not_allowed")
 
     gone = await h.http.delete(comment, auth=GALLERY)
     assert (gone.status_code, gone.json()) == (200, {"item": "1"})
     assert code(await h.http.delete(comment, auth=GALLERY)) == (404, "not_found")
-
-    for _ in range(2):
-        assert (await h.http.put(block, auth=GALLERY)).status_code == 204
-    assert code(await h.http.post(COMMENTS, headers=hd, json={"body": "x"})) == (403, "comments_blocked")
-    assert (await h.http.delete(block, auth=GALLERY)).status_code == 204
-    assert (await h.http.post(COMMENTS, headers=hd, json={"body": "x"})).status_code == 201

@@ -212,6 +212,28 @@ comment_blocks = Table(
     PrimaryKeyConstraint("site", "user_id"),
 )
 
+# What each backend said when it started: the permissions it knows, [{id, label}], and its admins, who come from its
+# own settings.
+services = Table(
+    "services",
+    metadata,
+    Column("id", Text, primary_key=True),  # the client's id
+    Column("permissions", JSONB, nullable=False),
+    Column("admins", JSONB, nullable=False),
+)
+
+# Who may do what on a service, besides its admins. Not tied to `users`: someone may be given a permission before they
+# ever sign in, so `login` is the name they were added under.
+service_people = Table(
+    "service_people",
+    metadata,
+    Column("service", Text, ForeignKey("services.id", ondelete="CASCADE"), nullable=False),
+    Column("user_id", Text, nullable=False),
+    Column("login", Text, nullable=False),
+    Column("permissions", JSONB, nullable=False),
+    PrimaryKeyConstraint("service", "user_id"),
+)
+
 audit = Table(
     "audit",
     metadata,
@@ -223,6 +245,7 @@ audit = Table(
     Column("ip", Text),
     Column("detail", JSONB),
     Index("audit_at", "at"),
+    Index("audit_permissions", "id", postgresql_where=text("event = 'permission.changed'")),
 )
 
 

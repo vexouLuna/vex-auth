@@ -53,7 +53,7 @@ import re
 import secrets
 import time
 import unicodedata
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -109,6 +109,8 @@ from vex_auth.db import (
     login_states,
     presets,
     progress,
+    service_people,
+    services,
     session_clients,
     sessions,
     twitch_tokens,
@@ -368,6 +370,7 @@ class UserV2Out(BaseModel):
 
 
 class MeV2Out(UserV2Out):
+    admin: bool = Field(description="May use the permissions page (AUTH_ADMIN_IDS)")
     created_at: str = Field(description="ISO 8601 UTC")
     csrf: str = Field(description="Send as X-CSRF-Token on every write")
     expires_at: str = Field(description="ISO 8601 UTC; when this session ends")
@@ -488,6 +491,97 @@ class CommentOut(LikeOut):
     body: str = Field(description="Plain text")
     created_at: str = Field(description="ISO 8601 UTC")
     can_delete: bool = Field(description="Whether the caller may delete it")
+
+
+# Where the list of people would be a surprise if it ever grew this long.
+PEOPLE_MAX = 1000
+UserId = Annotated[str, Field(pattern=r"^[0-9]{1,20}$")]
+Login = Annotated[str, Field(pattern=r"^[A-Za-z0-9_]{1,40}$")]
+PermissionId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")]
+
+
+class Permission(V2In):
+    id: PermissionId
+    label: str = Field(min_length=1, max_length=60)
+
+
+class PersonSeed(V2In):
+    id: UserId
+    login: Login
+    permissions: list[PermissionId]
+
+
+class ServiceIn(V2In):
+    permissions: list[Permission] = Field(max_length=50)
+    admins: list[UserId] = Field(max_length=PEOPLE_MAX, description="From the service's own settings")
+    people: list[PersonSeed] = Field(
+        default=[], max_length=PEOPLE_MAX, description="Who had what before; read the first time only"
+    )
+
+
+class PersonIn(V2In):
+    login: Login
+    permissions: list[PermissionId] = Field(max_length=50)
+    comment: bool = True
+
+
+class PersonByIn(V2In):
+    login: Login
+    permissions: list[PermissionId] | None = Field(default=None, max_length=50, description="null leaves them alone")
+    comment: bool = True
+    by: UserId | None = Field(description="Who is changing it; null for someone without a Twitch id there")
+
+
+class PersonOut(BaseModel):
+    id: str
+    login: str | None = Field(description="Their name now, or the one they were added under if they never signed in")
+    display_name: str | None
+    permissions: list[str]
+    comment: bool = Field(description="May comment on the service's site")
+
+
+class PeopleOut(BaseModel):
+    items: list[PersonOut]
+
+
+class AdminOut(BaseModel):
+    id: str
+    login: str | None
+    display_name: str | None
+
+
+class ServiceOut(BaseModel):
+    id: str
+    permissions: list[Permission]
+    comments: bool = Field(description="It has comments, so someone can be kept from commenting")
+    admins: list[AdminOut]
+    people: list[PersonOut]
+
+
+class PermissionsOut(BaseModel):
+    page_admins: list[AdminOut] = Field(description="AUTH_ADMIN_IDS")
+    comment_moderators: list[AdminOut] = Field(description="AUTH_MODERATOR_IDS")
+    services: list[ServiceOut]
+
+
+class Held(BaseModel):
+    permissions: list[str]
+    comment: bool
+
+
+class PermissionChange(BaseModel):
+    id: int
+    at: str = Field(description="ISO 8601 UTC")
+    by: AdminOut | None
+    person: AdminOut
+    service: str
+    before: Held
+    after: Held
+
+
+class PermissionLog(BaseModel):
+    items: list[PermissionChange]
+    next_cursor: str | None
 
 
 class RemovedOut(BaseModel):
@@ -671,6 +765,9 @@ progress_v2_body = json_body(ProgressV2In, 422, "invalid")  # /v2 only: always a
 merge_v2_body = json_body(ProgressV2Merge, 422, "invalid")
 preset_body = json_body(PresetIn, 422, "invalid")
 comment_body = json_body(CommentIn, 422, "invalid")
+service_body = json_body(ServiceIn, 422, "invalid")
+person_body = json_body(PersonIn, 422, "invalid")
+person_by_body = json_body(PersonByIn, 422, "invalid")
 
 PresetKind = Annotated[str, Path(pattern=PRESET_KIND_PATTERN)]
 
@@ -1323,6 +1420,7 @@ def create_app(
             return JSONResponse(
                 {
                     **_user_v2(row),
+                    "admin": row.id in settings.admins,
                     "created_at": _utc(row.created_at),
                     "csrf": row.csrf,
                     "expires_at": _utc(row.expires_at),
@@ -1372,6 +1470,13 @@ def create_app(
                 detail=case((func.jsonb_typeof(audit.c.detail) == "object", without_login), else_=audit.c.detail),
             )
         )
+        # Changes to what they may do, made by someone else.
+        await conn.execute(
+            update(audit)
+            .where(audit.c.event == "permission.changed", audit.c.detail["person"].astext == sess.user_id)
+            .values(detail=without_login.op("||", return_type=JSONB)(func.jsonb_build_object("person", anon)))
+        )
+        await conn.execute(delete(service_people).where(service_people.c.user_id == sess.user_id))
         await conn.execute(
             insert(audit).values(at=clock(), event="forgotten", user_id=anon, detail={"revoke": revoked})
         )
@@ -1977,22 +2082,6 @@ def create_app(
             raise Refused(404, "not_found")
         return JSONResponse({"item": item})
 
-    @app.put("/v2/social/{site}/blocks/{user_id}", status_code=204, responses=BACKEND_FAILS, tags=["backend"])
-    async def social_block(site: str, user_id: TwitchId, client: Backend, conn: WriteConn) -> Response:
-        """They can't comment on the site any more. What they wrote stays."""
-        if client.social_site != site:
-            raise Refused(403, "site_not_allowed")
-        await conn.execute(pg_insert(comment_blocks).values(site=site, user_id=user_id).on_conflict_do_nothing())
-        return Response(status_code=204)
-
-    @app.delete("/v2/social/{site}/blocks/{user_id}", status_code=204, responses=BACKEND_FAILS, tags=["backend"])
-    async def social_unblock(site: str, user_id: TwitchId, client: Backend, conn: WriteConn) -> Response:
-        if client.social_site != site:
-            raise Refused(403, "site_not_allowed")
-        theirs = (comment_blocks.c.site == site, comment_blocks.c.user_id == user_id)
-        await conn.execute(delete(comment_blocks).where(*theirs))
-        return Response(status_code=204)
-
     @app.get(
         "/v2/social/{site}/{item}",
         response_model=SocialOut,
@@ -2193,6 +2282,240 @@ def create_app(
             delete(comment_likes).where(comment_likes.c.comment_id == comment_id, who.matches(comment_likes))
         )
         return like_state(await comment_like_state(conn, comment_id, who), None)
+
+    # ── permissions ────────────────────────────────────────────────────────────
+    # Kept here for every service, by Twitch id. A service's admins come from its own settings: it reports them, and
+    # nothing here changes them.
+
+    async def require_admin(request: Request, sess: ReadSession) -> Session:
+        """One of AUTH_ADMIN_IDS on home_url's own page: the other sites can't reach this, whatever runs on them."""
+        if sess.user_id not in settings.admins:
+            raise Refused(403, "forbidden")
+        if request.headers.get("origin") != origin_of(settings.home_url):
+            raise Refused(403, "origin_not_allowed")
+        return sess
+
+    Admin = Annotated[Session, Depends(require_admin)]  # noqa: N806
+
+    async def names_of(conn: AsyncConnection, ids: Iterable[str]) -> dict[str, Any]:
+        found = await conn.execute(select(users.c.id, users.c.login, users.c.display_name).where(users.c.id.in_(ids)))
+        return {row.id: row for row in found}
+
+    def named(names: dict[str, Any], user_id: str, fallback: str | None = None) -> dict[str, Any]:
+        row = names.get(user_id)
+        return {
+            "id": user_id,
+            "login": row.login if row else fallback or None,
+            "display_name": row.display_name if row else None,
+        }
+
+    async def people_of(conn: AsyncConnection, service: Row[Any]) -> list[dict[str, Any]]:
+        """Everyone with a permission on the service, and everyone kept from commenting there."""
+        client = clients.get(service.id)
+        site = client.social_site if client else None
+        known = {p["id"] for p in service.permissions}
+        rows = await conn.execute(select(service_people).where(service_people.c.service == service.id))
+        held = {row.user_id: row for row in rows}
+        blocked = set(await conn.scalars(select(comment_blocks.c.user_id).where(comment_blocks.c.site == site)))
+        names = await names_of(conn, held.keys() | blocked)
+        people = [
+            {
+                **named(names, user_id, held[user_id].login if user_id in held else None),
+                # one the service no longer has is as good as not given
+                "permissions": sorted(known & set(held[user_id].permissions)) if user_id in held else [],
+                "comment": user_id not in blocked,
+            }
+            for user_id in held.keys() | blocked
+        ]
+        return sorted(people, key=lambda p: (p["login"] or "", p["id"]))
+
+    async def set_person(
+        conn: AsyncConnection,
+        request: Request,
+        service_id: str,
+        user_id: str,
+        *,
+        login: str,
+        permissions: list[str] | None,
+        comment: bool,
+        by: str | None,
+    ) -> None:
+        # Locked, so two changes to a service can't each write over the other's.
+        service = (await conn.execute(select(services).where(services.c.id == service_id).with_for_update())).first()
+        if service is None:
+            raise Refused(404, "not_found")
+        if user_id in service.admins:
+            raise Refused(403, "is_admin")
+        if set(permissions or ()) - {p["id"] for p in service.permissions}:
+            raise Refused(422, "unknown_permission")
+        client = clients.get(service_id)
+        site = client.social_site if client else None
+        if not (comment or site):
+            raise Refused(422, "no_comments_here")
+        theirs = (service_people.c.service == service_id, service_people.c.user_id == user_id)
+        block = (comment_blocks.c.site == site, comment_blocks.c.user_id == user_id)
+        held = await conn.scalar(select(service_people.c.permissions).where(*theirs))
+        blocked = (await conn.execute(select(comment_blocks).where(*block))).first() is not None
+        before = {"permissions": sorted(held or ()), "comment": not blocked}
+        after = {
+            "permissions": before["permissions"] if permissions is None else sorted(set(permissions)),
+            "comment": comment,
+        }
+        if after == before:
+            return
+        if after["permissions"] or not comment:
+            values = {"login": login.lower(), "permissions": after["permissions"]}
+            await conn.execute(
+                pg_insert(service_people)
+                .values(service=service_id, user_id=user_id, **values)
+                .on_conflict_do_update(index_elements=["service", "user_id"], set_=values)
+            )
+        else:
+            await conn.execute(delete(service_people).where(*theirs))
+        if blocked and comment:
+            await conn.execute(delete(comment_blocks).where(*block))
+        elif not (blocked or comment):
+            await conn.execute(insert(comment_blocks).values(site=site, user_id=user_id))
+        await record(
+            conn,
+            "permission.changed",
+            request,
+            user_id=by,
+            client_id=service_id,
+            person=user_id,
+            login=login.lower(),
+            before=before,
+            after=after,
+        )
+
+    @app.put("/v2/service", status_code=204, responses={401: PROBLEM, 422: PROBLEM, 429: PROBLEM}, tags=["backend"])
+    async def service_put(
+        body: Annotated[ServiceIn, Depends(service_body)], client: Backend, conn: WriteConn
+    ) -> Response:
+        """A backend starting: the permissions it has and its admins. `people` is what it kept itself before this did,
+        and counts the first time only."""
+        values = body.model_dump(include={"permissions", "admins"})
+        new = await conn.scalar(
+            pg_insert(services).values(id=client.id, **values).on_conflict_do_nothing().returning(services.c.id)
+        )
+        if new is None:
+            await conn.execute(update(services).where(services.c.id == client.id).values(**values))
+        elif body.people:
+            seeds = {p.id: p for p in body.people}
+            await conn.execute(
+                insert(service_people),
+                [
+                    {"service": client.id, "user_id": p.id, "login": p.login.lower(), "permissions": p.permissions}
+                    for p in seeds.values()
+                ],
+            )
+        return Response(status_code=204)
+
+    @app.get(
+        "/v2/service/people",
+        response_model=PeopleOut,
+        responses={401: PROBLEM, 404: PROBLEM, 429: PROBLEM},
+        tags=["backend"],
+    )
+    async def service_people_get(client: Backend, conn: ReadConn) -> Response:
+        """Who may do what on this backend, besides its admins. Asked for often, so it is the whole list at once."""
+        service = (await conn.execute(select(services).where(services.c.id == client.id))).first()
+        if service is None:  # not an empty list: that would say everyone lost what they had
+            raise Refused(404, "not_found")
+        return JSONResponse({"items": await people_of(conn, service)})
+
+    PERSON_FAILS: dict[int | str, dict[str, Any]] = {  # noqa: N806
+        401: PROBLEM,
+        403: PROBLEM,
+        404: PROBLEM,
+        422: PROBLEM,
+        429: PROBLEM,
+    }
+
+    @app.put("/v2/service/people/{user_id}", status_code=204, responses=PERSON_FAILS, tags=["backend"])
+    async def service_person_put(
+        request: Request,
+        user_id: TwitchId,
+        body: Annotated[PersonByIn, Depends(person_by_body)],
+        client: Backend,
+        conn: WriteConn,
+    ) -> Response:
+        """A change made on the service itself, which has checked that `by` may make it."""
+        await set_person(conn, request, client.id, user_id, **body.model_dump())
+        return Response(status_code=204)
+
+    @app.get("/v2/permissions", response_model=PermissionsOut, responses={401: PROBLEM, 403: PROBLEM}, tags=["admin"])
+    async def permissions_get(_: Admin, conn: ReadConn) -> Response:
+        rows = (await conn.execute(select(services).order_by(services.c.id))).all()
+        config = settings.admins | settings.moderators
+        names = await names_of(conn, config.union(*(row.admins for row in rows)))
+        return JSONResponse(
+            {
+                "page_admins": [named(names, i) for i in sorted(settings.admins)],
+                "comment_moderators": [named(names, i) for i in sorted(settings.moderators)],
+                "services": [
+                    {
+                        "id": row.id,
+                        "permissions": row.permissions,
+                        "comments": bool((client := clients.get(row.id)) and client.social_site),
+                        "admins": [named(names, i) for i in row.admins],
+                        "people": await people_of(conn, row),
+                    }
+                    for row in rows
+                ],
+            }
+        )
+
+    @app.get(
+        "/v2/permissions/log",
+        response_model=PermissionLog,
+        responses={400: PROBLEM, 401: PROBLEM, 403: PROBLEM, 422: PROBLEM},
+        tags=["admin"],
+    )
+    async def permissions_log(_: Admin, conn: ReadConn, cursor: str | None = None, limit: Limit = 50) -> Response:
+        after = _decode_cursor(cursor)
+        rows = (
+            await conn.execute(
+                select(audit)
+                .where(audit.c.event == "permission.changed", *([audit.c.id < after[0]] if after else []))
+                .order_by(audit.c.id.desc())
+                .limit(limit + 1)
+            )
+        ).all()
+        more, rows = len(rows) > limit, rows[:limit]
+        names = await names_of(
+            conn, {row.user_id for row in rows if row.user_id} | {row.detail["person"] for row in rows}
+        )
+        return JSONResponse(
+            {
+                "items": [
+                    {
+                        "id": row.id,
+                        "at": _utc(row.at),
+                        "by": named(names, row.user_id) if row.user_id else None,
+                        "person": named(names, row.detail["person"], row.detail.get("login")),
+                        "service": row.client_id,
+                        "before": row.detail["before"],
+                        "after": row.detail["after"],
+                    }
+                    for row in rows
+                ],
+                "next_cursor": _encode_cursor([rows[-1].id, ""]) if more else None,
+            }
+        )
+
+    @app.put("/v2/permissions/{service}/{user_id}", status_code=204, responses=PERSON_FAILS, tags=["admin"])
+    async def permissions_put(
+        request: Request,
+        service: str,
+        user_id: TwitchId,
+        body: Annotated[PersonIn, Depends(person_body)],
+        admin: Admin,
+        _: WriteSession,
+        conn: WriteConn,
+    ) -> Response:
+        await set_person(conn, request, service, user_id, by=admin.user_id, **body.model_dump())
+        return Response(status_code=204)
 
     # ── backends ───────────────────────────────────────────────────────────────
 
