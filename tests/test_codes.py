@@ -4,15 +4,24 @@ from __future__ import annotations
 
 from typing import Any
 
-from tests.conftest import ALICE, BOT_REDIRECT, SITE, VODS_REDIRECT, Harness, make_settings
+from tests.conftest import (
+    ALICE,
+    BOT_REDIRECT,
+    MODERATED,
+    SITE,
+    VODS_REDIRECT,
+    Harness,
+    authorize,
+    make_settings,
+)
 from tests.test_guards import answer, error
-from tests.test_signin import DTP, MODERATED, VODS, authorize, query
+from tests.test_signin import DTP, VODS, query
 from vex_auth.app import CSRF_HEADER
 
 
 async def signed_in(h: Harness) -> dict[str, str]:
     await h.sign_in()
-    return {"Origin": SITE, CSRF_HEADER: str((await h.me()).json()["csrf"])}
+    return {"Origin": SITE, **await h.csrf()}
 
 
 async def mint(h: Harness, headers: dict[str, str], client_id: str = "vods-admin") -> str:
@@ -90,7 +99,7 @@ async def test_a_missing_scope_is_409(h: Harness) -> None:
     # Through /authorize once, and the scope is held: fetch works from then on.
     params = await h.twitch_redirect(await authorize(h, "dtp", BOT_REDIRECT, MODERATED))
     query(await h.approve(params, ALICE))
-    hd[CSRF_HEADER] = str((await h.me()).json()["csrf"])  # that sign-in started a new session
+    hd.update(await h.csrf())  # that sign-in started a new session
     code = await mint(h, hd, "dtp")
     resp = await h.http.post("/v1/token", headers=DTP, json={"code": code, "redirect_uri": BOT_REDIRECT})
     assert resp.status_code == 200

@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.conftest import ALICE, BOB, SITE, Harness
-from tests.test_presets import csrf, invalid
+from tests.test_presets import invalid
 from vex_auth.app import FILE_MAX, FILES_MAX, FILES_TOTAL_MAX, sniff
 from vex_auth.db import files
 
@@ -42,7 +42,7 @@ def test_sniff(data: bytes, kind: str | None) -> None:
 
 async def test_upload_list_read_delete(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     up = await h.http.post(
         "/v2/files", params={"name": " spin.mp3\n"}, headers={**hd, "Content-Type": "text/html"}, content=MP3
     )
@@ -70,7 +70,7 @@ async def test_upload_list_read_delete(h: Harness) -> None:
 
 async def test_refuses_other_kinds_and_empty(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     svg = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
     assert invalid(await h.http.post("/v2/files", headers={**hd, "Content-Type": "image/svg+xml"}, content=svg)) == [
         "body"
@@ -81,7 +81,7 @@ async def test_refuses_other_kinds_and_empty(h: Harness) -> None:
 
 async def test_size_caps(h: Harness, engine: AsyncEngine) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     big = await h.http.post("/v2/files", headers=hd, content=PNG + b"\x00" * (FILE_MAX - len(PNG) + 1))
     assert (big.status_code, big.json()["code"]) == (413, "too_large")
     assert (
@@ -108,7 +108,7 @@ async def test_size_caps(h: Harness, engine: AsyncEngine) -> None:
 
 async def test_count_cap(h: Harness, engine: AsyncEngine) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     rows = [
         {
             "id": f"file-id-{i:08}",
@@ -129,11 +129,11 @@ async def test_count_cap(h: Harness, engine: AsyncEngine) -> None:
 
 async def test_files_belong_to_one_user(h: Harness) -> None:
     await h.sign_in()
-    fid = (await h.http.post("/v2/files", headers=await csrf(h), content=PNG)).json()["id"]
+    fid = (await h.http.post("/v2/files", headers=await h.csrf_v2(), content=PNG)).json()["id"]
     bob = h.another_browser()
     await bob.sign_in(BOB)
     assert (await bob.http.get("/v2/files")).json()["items"] == []  # never another user's list
-    assert (await bob.http.delete(f"/v2/files/{fid}", headers=await csrf(bob))).status_code == 204
+    assert (await bob.http.delete(f"/v2/files/{fid}", headers=await bob.csrf_v2())).status_code == 204
     assert [i["id"] for i in (await h.http.get("/v2/files")).json()["items"]] == [fid]
 
 
@@ -154,14 +154,14 @@ async def test_signed_out_and_csrf(h: Harness) -> None:
 
 async def test_upload_rate_limit(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     codes = [(await h.http.post("/v2/files", headers=hd, content=PNG)).status_code for _ in range(31)]
     assert codes == [201] * 30 + [429]
 
 
 async def test_forget_me_removes_files(h: Harness, engine: AsyncEngine) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     await h.http.post("/v2/files", headers=hd, content=PNG)
     forgot = await h.http.request("DELETE", "/v2/me", headers=hd, json={"confirm": "alice"})
     assert forgot.status_code == 204

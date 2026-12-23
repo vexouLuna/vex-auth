@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import httpx
 import pytest
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import ALICE, BOB, MODERATOR, SITE, Harness
+from tests.conftest import ALICE, BOB, MODERATOR, SITE, Harness, code, count_rows
 from vex_auth.app import COMMENT_MAX, CSRF_HEADER_V2
 from vex_auth.db import comment_likes, comments, likes
 from vex_auth.twitch import Profile
@@ -24,15 +21,6 @@ COMMENTS = "/v2/comments/cats/1"
 async def signed_in(h: Harness, profile: Profile = ALICE) -> dict[str, str]:
     await h.sign_in(profile)
     return {**ORIGIN, CSRF_HEADER_V2: (await h.http.get("/v2/me")).json()["csrf"]}
-
-
-def code(resp: httpx.Response) -> tuple[int, str]:
-    return resp.status_code, resp.json()["code"]
-
-
-async def rows(engine: AsyncEngine, table: Any) -> int:
-    async with engine.connect() as conn:
-        return int(await conn.scalar(select(func.count()).select_from(table)) or 0)
 
 
 async def test_like_without_an_account(h: Harness) -> None:
@@ -68,7 +56,7 @@ async def test_signing_in_claims_the_browsers_likes_once(h: Harness, engine: Asy
     assert {i["item"] for i in (await h.http.get("/v2/likes/cats")).json()["items"]} == {"1", "2"}
     seen = (await h.http.get(COMMENTS)).json()["items"][0]
     assert (seen["likes"], seen["liked"]) == (1, True)
-    assert (await rows(engine, likes), await rows(engine, comment_likes)) == (2, 1)
+    assert (await count_rows(engine, likes), await count_rows(engine, comment_likes)) == (2, 1)
 
 
 async def test_a_made_up_visitor_cookie_is_not_believed(h: Harness) -> None:
@@ -154,7 +142,7 @@ async def test_deleting_comments(h: Harness, engine: AsyncEngine) -> None:
     assert (await mod.http.delete(f"/v2/comments/{ids[0]}", headers=mod_hd)).status_code == 204
     assert (await h.http.delete(f"/v2/comments/{ids[1]}", headers=hd)).status_code == 204
     assert code(await h.http.delete(f"/v2/comments/{ids[1]}", headers=hd)) == (404, "not_found")
-    assert await rows(engine, comment_likes) == 0
+    assert await count_rows(engine, comment_likes) == 0
 
 
 async def test_forget_me_takes_likes_and_comments(h: Harness, engine: AsyncEngine) -> None:
@@ -168,7 +156,11 @@ async def test_forget_me_takes_likes_and_comments(h: Harness, engine: AsyncEngin
     await h.http.put(f"/v2/comments/{theirs}/like", headers=hd)
     assert (await h.http.request("DELETE", "/v2/me", headers=hd, json={"confirm": "alice"})).status_code == 204
     assert [c["body"] for c in (await bob.http.get(COMMENTS)).json()["items"]] == ["theirs"]
-    assert (await rows(engine, likes), await rows(engine, comment_likes), await rows(engine, comments)) == (0, 0, 1)
+    assert (
+        await count_rows(engine, likes),
+        await count_rows(engine, comment_likes),
+        await count_rows(engine, comments),
+    ) == (0, 0, 1)
 
 
 async def test_the_sites_backend_reads_counts_and_clears(h: Harness) -> None:
