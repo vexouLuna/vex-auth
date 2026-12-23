@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import sys
 from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -13,10 +15,10 @@ import httpx
 import psycopg
 import pytest
 from cryptography.fernet import Fernet
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from vex_auth.app import create_app
+from vex_auth.app import CSRF_HEADER, CSRF_HEADER_V2, create_app
 from vex_auth.config import Settings
 from vex_auth.db import downgrade, metadata, upgrade
 from vex_auth.twitch import Profile, Token, TokenRevoked, TwitchError
@@ -32,6 +34,8 @@ CLIENTS = (
     '{"id":"vods-admin","secret":"vods-secret","redirect_uris":["' + VODS_REDIRECT + '"],"scopes":[]},'
     '{"id":"gallery","secret":"gallery-secret","redirect_uris":["http://cats.test/"],"scopes":[],"social_site":"cats"}]'
 )
+MODERATED = "user:read:moderated_channels"
+ENTRY = {"t": 1, "duration": 9, "updatedAt": 1}
 
 
 if sys.platform == "win32":
@@ -41,20 +45,29 @@ if sys.platform == "win32":
         return {"selector": asyncio.SelectorEventLoop}
 
 
-@pytest.fixture(scope="session")
-def db_url() -> Iterator[str]:
+@contextmanager
+def scratch_db(name: str) -> Iterator[str]:
+    """A fresh, empty database for as long as the block runs; yields its `postgresql://` URL."""
     admin = os.environ.get("TEST_DATABASE_URL", ADMIN)
     with psycopg.connect(admin, autocommit=True) as conn:
-        conn.execute(f"DROP DATABASE IF EXISTS {DB_NAME} WITH (FORCE)")
-        conn.execute(f"CREATE DATABASE {DB_NAME}")
-    url = admin.rsplit("/", 1)[0].replace("postgresql://", "postgresql+psycopg://") + f"/{DB_NAME}"
-    # Every revision must go both ways: up, all the way down, and up again.
-    upgrade(url)
-    downgrade(url, "base")
-    upgrade(url)
-    yield url
-    with psycopg.connect(admin, autocommit=True) as conn:
-        conn.execute(f"DROP DATABASE IF EXISTS {DB_NAME} WITH (FORCE)")
+        conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {name}")
+    try:
+        yield admin.rsplit("/", 1)[0] + f"/{name}"
+    finally:
+        with psycopg.connect(admin, autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
+
+
+@pytest.fixture(scope="session")
+def db_url() -> Iterator[str]:
+    with scratch_db(DB_NAME) as plain:
+        url = plain.replace("postgresql://", "postgresql+psycopg://")
+        # Every revision must go both ways: up, all the way down, and up again.
+        upgrade(url)
+        downgrade(url, "base")
+        upgrade(url)
+        yield url
 
 
 @pytest.fixture(scope="session")
@@ -69,6 +82,20 @@ async def clean(engine: AsyncEngine) -> None:
     names = ", ".join(t.name for t in metadata.sorted_tables)
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
+
+
+async def count_rows(engine: AsyncEngine, table: Any, *where: Any) -> int:
+    async with engine.connect() as conn:
+        return int(await conn.scalar(select(func.count()).select_from(table).where(*where)) or 0)
+
+
+def basic(client_id: str, secret: str) -> dict[str, str]:
+    return {"Authorization": "Basic " + base64.b64encode(f"{client_id}:{secret}".encode()).decode()}
+
+
+def code(resp: httpx.Response) -> tuple[int, str]:
+    """A /v2 refusal: its status and problem code."""
+    return resp.status_code, resp.json()["code"]
 
 
 @dataclass
@@ -179,6 +206,20 @@ class Harness:
 
     async def me(self) -> httpx.Response:
         return await self.http.get("/v1/me", headers={"Origin": SITE})
+
+    async def csrf(self) -> dict[str, str]:
+        """The /v1 CSRF header of the signed-in session."""
+        return {CSRF_HEADER: str((await self.me()).json()["csrf"])}
+
+    async def csrf_v2(self) -> dict[str, str]:
+        """The /v2 CSRF header of the signed-in session."""
+        resp = await self.http.get("/v2/me", headers={"Origin": SITE})
+        return {CSRF_HEADER_V2: str(resp.json()["csrf"])}
+
+
+async def authorize(h: Harness, client: str, redirect: str, scope: str = "", state: str = "st-1") -> httpx.Response:
+    params = {"client_id": client, "redirect_uri": redirect, "state": state, "scope": scope}
+    return await h.http.get("/authorize", params=params)
 
 
 def make_settings(**kw: Any) -> Settings:

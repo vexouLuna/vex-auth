@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import ALICE, BOB, MODERATOR, SITE, Harness
+from tests.conftest import ALICE, BOB, MODERATOR, SITE, Harness, code
 from vex_auth.app import CSRF_HEADER_V2
 from vex_auth.db import audit
 
@@ -17,10 +17,6 @@ UPLOAD, MODERATE = {"id": "upload", "label": "Add pictures"}, {"id": "moderate",
 REPORT: dict[str, Any] = {"permissions": [UPLOAD, MODERATE], "admins": [MODERATOR.id]}
 BOB_PAGE = f"/v2/permissions/gallery/{BOB.id}"
 BOB_SERVICE = f"/v2/service/people/{BOB.id}"
-
-
-def code(resp: Any) -> tuple[int, str]:
-    return resp.status_code, resp.json()["code"]
 
 
 async def signed_in(h: Harness, who: Any = MODERATOR) -> dict[str, str]:

@@ -2,24 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Any
 
 import httpx
 import psycopg
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import ADMIN, ALICE, BOB, SITE, Harness
+from tests.conftest import ALICE, BOB, Harness, count_rows, scratch_db
 from vex_auth.app import CSRF_HEADER_V2, PRESET_VALUE_MAX, PRESETS_MAX
 from vex_auth.db import presets, upgrade
 
 NOW = "2026-09-29T12:00:00Z"  # the harness's clock
-
-
-async def csrf(h: Harness) -> dict[str, str]:
-    return {CSRF_HEADER_V2: (await h.http.get("/v2/me", headers={"Origin": SITE})).json()["csrf"]}
 
 
 def invalid(resp: httpx.Response) -> list[Any]:
@@ -31,14 +26,12 @@ def invalid(resp: httpx.Response) -> list[Any]:
 
 
 async def count(engine: AsyncEngine, user_id: str) -> int:
-    async with engine.connect() as conn:
-        query = select(func.count()).select_from(presets).where(presets.c.user_id == user_id)
-        return int(await conn.scalar(query) or 0)
+    return await count_rows(engine, presets, presets.c.user_id == user_id)
 
 
 async def test_round_trip_replace_delete(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     assert (await h.http.get("/v2/presets/obs.chat")).json() == {"items": [], "next_cursor": None}
     value = {"font": "Inter", "size": 24, "nested": {"shadow": True, "tags": ["a", "ü"]}}
     put = await h.http.put("/v2/presets/obs.chat/Stream", headers=hd, json={"value": value})
@@ -74,10 +67,10 @@ async def test_round_trip_replace_delete(h: Harness) -> None:
 
 async def test_presets_belong_to_one_user(h: Harness) -> None:
     await h.sign_in()
-    await h.http.put("/v2/presets/obs.chat/Mine", headers=await csrf(h), json={"value": {"who": "alice"}})
+    await h.http.put("/v2/presets/obs.chat/Mine", headers=await h.csrf_v2(), json={"value": {"who": "alice"}})
     bob = h.another_browser()
     await bob.sign_in(BOB)
-    hd = await csrf(bob)
+    hd = await bob.csrf_v2()
     assert (await bob.http.get("/v2/presets/obs.chat")).json()["items"] == []
     await bob.http.put("/v2/presets/obs.chat/Mine", headers=hd, json={"value": {"who": "bob"}})
     assert (await bob.http.delete("/v2/presets/obs.chat/Mine", headers=hd)).status_code == 204
@@ -104,7 +97,7 @@ async def test_signed_out_and_csrf(h: Harness) -> None:
 
 async def test_kind_and_name_limits(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     body: dict[str, Any] = {"value": {}}
     for kind in ("Obs", "a%20b", "k" * 65):
         assert invalid(await h.http.get(f"/v2/presets/{kind}")) == ["path", "kind"]
@@ -118,7 +111,7 @@ async def test_kind_and_name_limits(h: Harness) -> None:
 
 async def test_value_limits(h: Harness) -> None:
     await h.sign_in()
-    hd = {**await csrf(h), "Content-Type": "application/json"}
+    hd = {**await h.csrf_v2(), "Content-Type": "application/json"}
 
     async def put(content: str) -> httpx.Response:
         return await h.http.put("/v2/presets/obs.chat/a", headers=hd, content=content.encode())
@@ -139,7 +132,7 @@ async def test_value_limits(h: Harness) -> None:
 
 async def test_at_most_fifty_per_kind(h: Harness, engine: AsyncEngine) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     rows = [
         {
             "user_id": ALICE.id,
@@ -165,11 +158,11 @@ async def test_at_most_fifty_per_kind(h: Harness, engine: AsyncEngine) -> None:
 
 async def test_forget_me_removes_presets(h: Harness, engine: AsyncEngine) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     await h.http.put("/v2/presets/obs.chat/a", headers=hd, json={"value": {}})
     bob = h.another_browser()
     await bob.sign_in(BOB)
-    await bob.http.put("/v2/presets/obs.chat/a", headers=await csrf(bob), json={"value": {}})
+    await bob.http.put("/v2/presets/obs.chat/a", headers=await bob.csrf_v2(), json={"value": {}})
     assert (await count(engine, ALICE.id), await count(engine, BOB.id)) == (1, 1)
     forgot = await h.http.request("DELETE", "/v2/me", headers=hd, json={"confirm": "alice"})
     assert forgot.status_code == 204
@@ -191,7 +184,7 @@ async def test_insert_without_public_id_gets_one(h: Harness, engine: AsyncEngine
 
 async def test_public_read_by_id(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     put = await h.http.put("/v2/presets/obs.wheel/Main", headers=hd, json={"value": {"options": ["a", "b"]}})
     pid = put.json()["public_id"]
     anyone = h.another_browser()  # an OBS source: no cookie
@@ -220,13 +213,7 @@ async def test_public_reads_are_rate_limited(h: Harness) -> None:
 
 def test_upgrade_gives_existing_presets_their_own_public_id() -> None:
     """Revision 0006 on a database that already holds presets: each gets a different id."""
-    admin = os.environ.get("TEST_DATABASE_URL", ADMIN)
-    name = "vex_auth_test_0006"
-    with psycopg.connect(admin, autocommit=True) as conn:
-        conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-        conn.execute(f"CREATE DATABASE {name}")
-    url = admin.rsplit("/", 1)[0] + f"/{name}"
-    try:
+    with scratch_db("vex_auth_test_0006") as url:
         upgrade(url.replace("postgresql://", "postgresql+psycopg://"), "0005")
         with psycopg.connect(url) as conn:
             conn.execute("INSERT INTO users VALUES ('1', 'a', 'A', NULL, NULL, now(), now())")
@@ -236,6 +223,3 @@ def test_upgrade_gives_existing_presets_their_own_public_id() -> None:
             ids = [r[0] for r in conn.execute("SELECT public_id FROM presets")]
         assert len(set(ids)) == 2
         assert all(re.fullmatch(r"[0-9a-f]{32}", i) for i in ids)
-    finally:
-        with psycopg.connect(admin, autocommit=True) as conn:
-            conn.execute(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
