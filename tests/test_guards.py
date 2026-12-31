@@ -7,7 +7,6 @@ write limit).
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from typing import Any
@@ -16,11 +15,10 @@ import httpx
 from sqlalchemy import event, insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import ALICE, Harness
+from tests.conftest import ALICE, ENTRY, Harness, basic
 from vex_auth.app import CSRF_HEADER, PROGRESS_MAX
 from vex_auth.db import progress
 
-ENTRY = {"t": 1, "duration": 9, "updatedAt": 1}
 EXPIRES = "2026-10-29T12:00:00+00:00"  # the harness clock plus the default 30 days
 BAD_BODIES: list[dict[str, Any]] = [
     {"content": b""},
@@ -69,13 +67,9 @@ def error(status: int, code: str) -> tuple[int, list[tuple[str, str]], bytes]:
 NO_CONTENT: tuple[int, list[tuple[str, str]], bytes] = (204, [VARY], b"")
 
 
-def basic(client_id: str, secret: str) -> dict[str, str]:
-    return {"Authorization": "Basic " + base64.b64encode(f"{client_id}:{secret}".encode()).decode()}
-
-
 async def signed_in(h: Harness) -> dict[str, str]:
     await h.sign_in()
-    return {CSRF_HEADER: (await h.me()).json()["csrf"]}
+    return await h.csrf()
 
 
 # ── /v1/me ───────────────────────────────────────────────────────────────────

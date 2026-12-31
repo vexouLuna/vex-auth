@@ -9,7 +9,6 @@ import httpx
 
 AUTHORIZE_URL = "https://id.twitch.tv/oauth2/authorize"
 TOKEN_URL = "https://id.twitch.tv/oauth2/token"
-VALIDATE_URL = "https://id.twitch.tv/oauth2/validate"
 REVOKE_URL = "https://id.twitch.tv/oauth2/revoke"
 HELIX = "https://api.twitch.tv/helix"
 

@@ -19,7 +19,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Scopes a client may ask Twitch for on top of plain identity. Anything else is refused: the service
 # holds these tokens, so it only ever asks for what one of its answers needs.
-EXTRA_SCOPES = frozenset({"user:read:moderated_channels"})
+MODERATED_SCOPE = "user:read:moderated_channels"
+EXTRA_SCOPES = frozenset({MODERATED_SCOPE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,11 @@ def origin_of(url: str) -> str | None:
     if ":" in host:
         host = f"[{host}]"
     return f"{parts.scheme}://{host}" + (f":{port}" if port else "")
+
+
+def _csv(s: str) -> list[str]:
+    """The items of a comma-separated setting, stripped, without the empty ones."""
+    return [item for part in s.split(",") if (item := part.strip())]
 
 
 SECRETS_DIR = Path(os.environ.get("AUTH_SECRETS_DIR", "/run/secrets"))
@@ -98,7 +104,7 @@ class Settings(BaseSettings):
 
     @cached_property
     def origins(self) -> frozenset[str]:
-        found = {origin_of(o.strip()) for o in self.site_origins.split(",") if o.strip()}
+        found = {origin_of(o) for o in _csv(self.site_origins)}
         return frozenset(o for o in found if o)
 
     @cached_property
@@ -124,11 +130,11 @@ class Settings(BaseSettings):
 
     @cached_property
     def moderators(self) -> frozenset[str]:
-        return frozenset(i.strip() for i in self.moderator_ids.split(",") if i.strip())
+        return frozenset(_csv(self.moderator_ids))
 
     @cached_property
     def admins(self) -> frozenset[str]:
-        return frozenset(i.strip() for i in self.admin_ids.split(",") if i.strip())
+        return frozenset(_csv(self.admin_ids))
 
     @cached_property
     def social_sites(self) -> frozenset[str]:

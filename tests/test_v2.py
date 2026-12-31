@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-from tests.conftest import SITE, Harness
+from tests.conftest import Harness
 from vex_auth.app import CSRF_HEADER, CSRF_HEADER_V2
 
 PROBLEM = "application/problem+json"
-
-
-async def csrf(h: Harness) -> dict[str, str]:
-    return {CSRF_HEADER_V2: (await h.http.get("/v2/me", headers={"Origin": SITE})).json()["csrf"]}
 
 
 async def test_errors_are_problem_details(h: Harness) -> None:
@@ -32,7 +28,7 @@ async def test_errors_are_problem_details(h: Harness) -> None:
 
 async def test_writes_need_x_csrf_token(h: Harness) -> None:
     await h.sign_in()
-    token = (await csrf(h))[CSRF_HEADER_V2]
+    token = (await h.csrf_v2())[CSRF_HEADER_V2]
     entry = {"position_seconds": 1, "duration_seconds": 9, "updated_at": "2026-10-29T12:00:00Z"}
     old_header = await h.http.put("/v2/progress/v1", headers={CSRF_HEADER: token}, json=entry)
     assert (old_header.status_code, old_header.json()["code"]) == (403, "csrf")
@@ -43,7 +39,7 @@ async def test_writes_need_x_csrf_token(h: Harness) -> None:
 async def test_invalid_body_lists_its_errors(h: Harness) -> None:
     await h.sign_in()
     body = {"position_seconds": -1, "duration_seconds": 9, "updated_at": "2026-10-29T12:00:00Z", "t": 1}
-    resp = await h.http.put("/v2/progress/v1", headers=await csrf(h), json=body)
+    resp = await h.http.put("/v2/progress/v1", headers=await h.csrf_v2(), json=body)
     assert resp.status_code == 422
     problem = resp.json()
     assert problem["code"] == "invalid"
@@ -53,7 +49,7 @@ async def test_invalid_body_lists_its_errors(h: Harness) -> None:
     }
     naive = {**body, "position_seconds": 1, "updated_at": "2026-10-29T12:00:00"}
     del naive["t"]
-    resp = await h.http.put("/v2/progress/v1", headers=await csrf(h), json=naive)
+    resp = await h.http.put("/v2/progress/v1", headers=await h.csrf_v2(), json=naive)
     assert resp.json()["errors"][0]["loc"] == ["body", "updated_at"]  # a timestamp needs its zone
 
 
@@ -66,7 +62,7 @@ async def test_me_is_snake_case_utc(h: Harness) -> None:
 
 async def test_progress_pages_by_cursor(h: Harness) -> None:
     await h.sign_in()
-    hd = await csrf(h)
+    hd = await h.csrf_v2()
     for i, at in enumerate(["2026-10-29T12:00:00Z", "2026-10-29T13:00:00.250Z", "2026-10-29T13:00:00.250Z"]):
         body = {"position_seconds": i, "duration_seconds": 60, "updated_at": at}
         resp = await h.http.put(f"/v2/progress/v{i}", headers=hd, json=body)

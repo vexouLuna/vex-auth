@@ -97,7 +97,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from vex_auth import __version__
-from vex_auth.config import EXTRA_SCOPES, Client, Settings, origin_of
+from vex_auth.config import EXTRA_SCOPES, MODERATED_SCOPE, Client, Settings, origin_of
 from vex_auth.db import (
     audit,
     codes,
@@ -136,7 +136,6 @@ READY_TIMEOUT_S = 5  # /readyz: a database slower than this counts as down
 STATE_TTL = timedelta(minutes=10)
 CODE_TTL = timedelta(seconds=60)
 CLEANUP_INTERVAL = timedelta(minutes=10)  # expired states and codes go at most this often, per process
-MODERATED_SCOPE = "user:read:moderated_channels"
 PROGRESS_MAX = 5000  # per user; the oldest go first
 MERGE_MAX = 500  # entries in one merge
 VOD_ID_PATTERN = r"^[A-Za-z0-9_.:-]{1,100}$"
@@ -202,10 +201,14 @@ class Limiter:
     def __init__(self, limit: int, window: float, clock: Callable[[], float] = time.monotonic) -> None:
         self.limit, self.window, self.clock = limit, window, clock
         self._hits: dict[str, list[float]] = {}
+        self._pruned = float("-inf")
 
     def allow(self, key: str) -> bool:
         now = self.clock()
-        if len(self._hits) > 10_000:  # forget quiet keys before the map grows without bound
+        # Forget quiet keys before the map grows without bound; at most once a window, or a flood of
+        # live keys would have every hit rebuild it.
+        if len(self._hits) > 10_000 and now - self._pruned >= self.window:
+            self._pruned = now
             self._hits = {k: v for k, v in self._hits.items() if v and now - v[-1] < self.window}
         hits = [t for t in self._hits.get(key, ()) if now - t < self.window]
         allowed = len(hits) < self.limit
@@ -658,6 +661,12 @@ def _encode_cursor(key: list[Any]) -> str:
     return base64.urlsafe_b64encode(json.dumps(key, separators=(",", ":")).encode()).rstrip(b"=").decode()
 
 
+def _page(rows: Sequence[Any], limit: int, key: Callable[[Any], list[Any]]) -> tuple[Sequence[Any], str | None]:
+    """A page of `rows`, fetched one past `limit` to tell, and the next page's cursor if there is one."""
+    page = rows[:limit]
+    return page, _encode_cursor(key(page[-1])) if len(rows) > limit else None
+
+
 ERROR_PAGE = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -776,9 +785,7 @@ async def preset_name(name: str) -> str:
     name = name.strip()
     if not 1 <= len(name) <= PRESET_NAME_MAX or "\x00" in name:
         msg = f"name must be 1 to {PRESET_NAME_MAX} characters"
-        raise Refused(
-            422, "invalid", errors=[{"loc": ["path", "name"], "msg": msg, "type": "string_length"}], message=INVALID
-        )
+        raise _invalid(["path", "name"], msg, "string_length")
     return name
 
 
@@ -995,6 +1002,10 @@ def create_app(
         )
         log.info(event, user=user_id, client=client_id, **detail)
 
+    def live(now: datetime) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
+        """What makes a session row still count: not revoked, not expired."""
+        return sessions.c.revoked_at.is_(None), sessions.c.expires_at > now
+
     async def current_session(conn: AsyncConnection, request: Request) -> Session | None:
         token = request.cookies.get(session_cookie)
         if not token:
@@ -1003,8 +1014,7 @@ def create_app(
             await conn.execute(
                 select(sessions.c.id, sessions.c.user_id, sessions.c.csrf, sessions.c.expires_at).where(
                     sessions.c.token_hash == _hash(token),
-                    sessions.c.revoked_at.is_(None),
-                    sessions.c.expires_at > clock(),
+                    *live(clock()),
                 )
             )
         ).first()
@@ -1016,7 +1026,7 @@ def create_app(
             await conn.execute(
                 select(users, sessions.c.expires_at)
                 .join(sessions, sessions.c.user_id == users.c.id)
-                .where(sessions.c.id == sid, sessions.c.revoked_at.is_(None), sessions.c.expires_at > now)
+                .where(sessions.c.id == sid, *live(now))
             )
         ).first()
 
@@ -1214,6 +1224,12 @@ def create_app(
         if not secrets.compare_digest(sent.encode(), sess.csrf.encode()):
             raise Refused(403, "csrf")
 
+    def check_write(request: Request, sess: Session) -> None:
+        """A signed-in user's state change: their CSRF token, within the limit."""
+        check_csrf(request, sess)
+        if not write_limit.allow(sess.user_id):
+            raise Refused(429, "rate_limited")
+
     async def require_session(request: Request, conn: ReadConn) -> Session:
         """The session of a browser request that only reads."""
         sess = await current_session(conn, request)
@@ -1226,9 +1242,7 @@ def create_app(
         sess = await current_session(conn, request)
         if sess is None:
             raise Refused(401, "signed_out")
-        check_csrf(request, sess)
-        if not write_limit.allow(sess.user_id):
-            raise Refused(429, "rate_limited")
+        check_write(request, sess)
         return sess
 
     async def signing_out(request: Request, conn: WriteConn) -> Session | None:
@@ -1343,7 +1357,7 @@ def create_app(
             )
         client = clients.get(row.client_id) if row.client_id else None
 
-        def fail(reason: str, message: str) -> Response:
+        def bounce(reason: str, message: str) -> Response:
             log.info("signin.failed", reason=reason, message=message, client=row.client_id)
             if client and row.client_redirect_uri in client.redirect_uris:
                 url = with_query(row.client_redirect_uri, error=reason, state=row.client_state or "")
@@ -1356,19 +1370,19 @@ def create_app(
         if row.client_id and client is None:
             return page(400, "Can't sign you in", "The app that sent you here is no longer registered.", row.return_to)
         if row.expires_at <= clock():
-            return fail("expired", "sign-in state expired")
+            return bounce("expired", "sign-in state expired")
         browser_state = request.cookies.get(state_cookie(state), "")
         if not browser_state or not secrets.compare_digest(browser_state.encode(), state.encode()):
-            return fail("expired", "this sign-in was started in another browser")
+            return bounce("expired", "this sign-in was started in another browser")
         if error := q.get("error"):
-            return fail("denied" if error == "access_denied" else "twitch", f"Twitch returned {error}")
+            return bounce("denied" if error == "access_denied" else "twitch", f"Twitch returned {error}")
         if not (code := q.get("code")):
-            return fail("twitch", "no authorization code")
+            return bounce("twitch", "no authorization code")
         try:
             token = await tw.exchange_code(code, settings.callback_url)
             profile = await tw.profile(token.access)
         except TwitchError as exc:
-            return fail("twitch", str(exc))
+            return bounce("twitch", str(exc))
         if client and row.client_redirect_uri and row.client_redirect_uri not in client.redirect_uris:
             return page(400, "Can't sign you in", "The app that sent you here is no longer registered.", row.return_to)
 
@@ -1406,8 +1420,7 @@ def create_app(
                     .join(sessions, sessions.c.user_id == users.c.id)
                     .where(
                         sessions.c.token_hash == _hash(token),
-                        sessions.c.revoked_at.is_(None),
-                        sessions.c.expires_at > clock(),
+                        *live(clock()),
                     )
                 )
             ).first()
@@ -1659,15 +1672,11 @@ def create_app(
                     and_(progress.c.updated_at == after[0], progress.c.vod_id > after[1]),
                 )
             )
-        rows = list(
+        found = (
             await conn.execute(query.order_by(progress.c.updated_at.desc(), progress.c.vod_id).limit(limit + 1))
-        )
-        more, rows = len(rows) > limit, rows[:limit]
-        last = rows[-1]._mapping if rows else None
-        return {
-            "items": [_progress_v2(r) for r in rows],
-            "next_cursor": _encode_cursor([last["updated_at"], last["vod_id"]]) if more and last else None,
-        }
+        ).all()
+        rows, next_cursor = _page(found, limit, lambda r: [r.updated_at, r.vod_id])
+        return {"items": [_progress_v2(r) for r in rows], "next_cursor": next_cursor}
 
     @app.get(
         "/v2/progress",
@@ -1748,9 +1757,7 @@ def create_app(
         )
         if (others or 0) >= PRESETS_MAX:
             msg = f"at most {PRESETS_MAX} presets per kind"
-            raise Refused(
-                422, "invalid", errors=[{"loc": ["path", "name"], "msg": msg, "type": "too_many"}], message=INVALID
-            )
+            raise _invalid(["path", "name"], msg, "too_many")
         stmt = pg_insert(presets).values(
             user_id=sess.user_id,
             kind=kind,
@@ -1956,9 +1963,7 @@ def create_app(
             raise Refused(403, "origin_not_allowed")
         sess = await current_session(conn, request)
         if sess is not None:
-            check_csrf(request, sess)
-            if not write_limit.allow(sess.user_id):
-                raise Refused(429, "rate_limited")
+            check_write(request, sess)
             return Liker(user_id=sess.user_id)
         if not visitor_like_limit.allow(ip_of(request)):
             raise Refused(429, "rate_limited")
@@ -2002,33 +2007,30 @@ def create_app(
             )
             await conn.execute(delete(table).where(table.c.visitor == visitor))
 
-    async def item_likes(conn: AsyncConnection, site: str, item: str, who: Liker) -> dict[str, Any]:
-        row = (
-            await conn.execute(
-                select(func.count(), func.coalesce(func.bool_or(who.matches(likes)), False)).where(
-                    likes.c.site == site, likes.c.item == item
-                )
-            )
-        ).one()
+    async def like_counts(
+        conn: AsyncConnection, table: Table, who: Liker, *where: ColumnElement[bool]
+    ) -> dict[str, Any]:
+        liked = func.coalesce(func.bool_or(who.matches(table)), False)
+        row = (await conn.execute(select(func.count(), liked).where(*where))).one()
         return {"likes": row[0], "liked": row[1]}
 
+    async def item_likes(conn: AsyncConnection, site: str, item: str, who: Liker) -> dict[str, Any]:
+        return await like_counts(conn, likes, who, likes.c.site == site, likes.c.item == item)
+
     async def comment_like_state(conn: AsyncConnection, comment_id: int, who: Liker) -> dict[str, Any]:
-        row = (
-            await conn.execute(
-                select(func.count(), func.coalesce(func.bool_or(who.matches(comment_likes)), False)).where(
-                    comment_likes.c.comment_id == comment_id
-                )
-            )
-        ).one()
-        return {"likes": row[0], "liked": row[1]}
+        return await like_counts(conn, comment_likes, who, comment_likes.c.comment_id == comment_id)
+
+    def own_site(client: Client, site: str) -> None:
+        # Called in the body, not a dependency: a bad path value answers 422 before a wrong site answers 403.
+        if client.social_site != site:
+            raise Refused(403, "site_not_allowed")
 
     @app.get("/v2/social/{site}", response_model=CountsPage, responses={401: PROBLEM, 403: PROBLEM}, tags=["backend"])
     async def social_counts(
         site: str, client: Backend, conn: ReadConn, limit: Limit = PAGE_DEFAULT, cursor: str | None = None
     ) -> Response:
         """The counts of every item that has any, by item, for the site's own backend to sort by."""
-        if client.social_site != site:
-            raise Refused(403, "site_not_allowed")
+        own_site(client, site)
         after = _decode_cursor(cursor)
         rows_of = [
             select(
@@ -2047,19 +2049,18 @@ def create_app(
                 .limit(limit + 1)
             )
         ).all()
-        more, rows = len(rows) > limit, rows[:limit]
+        page, next_cursor = _page(rows, limit, lambda r: [0, r[0]])
         return JSONResponse(
             {
-                "items": [{"item": r[0], "likes": int(r[1]), "comments": int(r[2])} for r in rows],
-                "next_cursor": _encode_cursor([0, rows[-1][0]]) if more else None,
+                "items": [{"item": r[0], "likes": int(r[1]), "comments": int(r[2])} for r in page],
+                "next_cursor": next_cursor,
             }
         )
 
     @app.delete("/v2/social/{site}/{item}", status_code=204, responses={401: PROBLEM, 403: PROBLEM}, tags=["backend"])
     async def social_clear(site: str, item: Item, client: Backend, conn: WriteConn) -> Response:
         """The site's backend deleted the item: its likes and comments go too."""
-        if client.social_site != site:
-            raise Refused(403, "site_not_allowed")
+        own_site(client, site)
         for table in (likes, comments):
             await conn.execute(delete(table).where(table.c.site == site, table.c.item == item))
         return Response(status_code=204)
@@ -2074,8 +2075,7 @@ def create_app(
     )
     async def social_comment_delete(site: str, comment_id: CommentId, client: Backend, conn: WriteConn) -> Response:
         """Removed by one of the site's own moderators, whom the site's backend knows and keeps the log of."""
-        if client.social_site != site:
-            raise Refused(403, "site_not_allowed")
+        own_site(client, site)
         gone = delete(comments).where(comments.c.id == comment_id, comments.c.site == site).returning(comments.c.item)
         item = await conn.scalar(gone)
         if item is None:
@@ -2110,12 +2110,9 @@ def create_app(
         if before:
             stmt = stmt.where(likes.c.id < before[0])
         rows = (await conn.execute(stmt.order_by(likes.c.id.desc()).limit(limit + 1))).all()
-        more, rows = len(rows) > limit, rows[:limit]
+        page, next_cursor = _page(rows, limit, lambda r: [r.id, ""])
         return JSONResponse(
-            {
-                "items": [{"item": r.item, "created_at": _utc(r.created_at)} for r in rows],
-                "next_cursor": _encode_cursor([rows[-1].id, ""]) if more else None,
-            }
+            {"items": [{"item": r.item, "created_at": _utc(r.created_at)} for r in page], "next_cursor": next_cursor}
         )
 
     LIKE_FAILS: dict[int | str, dict[str, Any]] = {  # noqa: N806
@@ -2174,13 +2171,8 @@ def create_app(
         if before:
             stmt = stmt.where(comments.c.id < before[0])
         rows = (await conn.execute(stmt.order_by(comments.c.id.desc()).limit(limit + 1))).all()
-        more, rows = len(rows) > limit, rows[:limit]
-        return JSONResponse(
-            {
-                "items": [comment_json(r, who.user_id) for r in rows],
-                "next_cursor": _encode_cursor([rows[-1].comment_id, ""]) if more else None,
-            }
-        )
+        page, next_cursor = _page(rows, limit, lambda r: [r.comment_id, ""])
+        return JSONResponse({"items": [comment_json(r, who.user_id) for r in page], "next_cursor": next_cursor})
 
     @app.get("/v2/comments/{site}", response_model=CommentPage, responses={404: PROBLEM, 429: PROBLEM}, tags=["social"])
     async def comments_of_site(
@@ -2309,10 +2301,13 @@ def create_app(
             "display_name": row.display_name if row else None,
         }
 
+    def site_of(service_id: str) -> str | None:
+        client = clients.get(service_id)
+        return client.social_site if client else None
+
     async def people_of(conn: AsyncConnection, service: Row[Any]) -> list[dict[str, Any]]:
         """Everyone with a permission on the service, and everyone kept from commenting there."""
-        client = clients.get(service.id)
-        site = client.social_site if client else None
+        site = site_of(service.id)
         known = {p["id"] for p in service.permissions}
         rows = await conn.execute(select(service_people).where(service_people.c.service == service.id))
         held = {row.user_id: row for row in rows}
@@ -2348,8 +2343,7 @@ def create_app(
             raise Refused(403, "is_admin")
         if set(permissions or ()) - {p["id"] for p in service.permissions}:
             raise Refused(422, "unknown_permission")
-        client = clients.get(service_id)
-        site = client.social_site if client else None
+        site = site_of(service_id)
         if not (comment or site):
             raise Refused(422, "no_comments_here")
         theirs = (service_people.c.service == service_id, service_people.c.user_id == user_id)
@@ -2457,7 +2451,7 @@ def create_app(
                     {
                         "id": row.id,
                         "permissions": row.permissions,
-                        "comments": bool((client := clients.get(row.id)) and client.social_site),
+                        "comments": bool(site_of(row.id)),
                         "admins": [named(names, i) for i in row.admins],
                         "people": await people_of(conn, row),
                     }
@@ -2482,9 +2476,9 @@ def create_app(
                 .limit(limit + 1)
             )
         ).all()
-        more, rows = len(rows) > limit, rows[:limit]
+        page, next_cursor = _page(rows, limit, lambda r: [r.id, ""])
         names = await names_of(
-            conn, {row.user_id for row in rows if row.user_id} | {row.detail["person"] for row in rows}
+            conn, {row.user_id for row in page if row.user_id} | {row.detail["person"] for row in page}
         )
         return JSONResponse(
             {
@@ -2498,9 +2492,9 @@ def create_app(
                         "before": row.detail["before"],
                         "after": row.detail["after"],
                     }
-                    for row in rows
+                    for row in page
                 ],
-                "next_cursor": _encode_cursor([rows[-1].id, ""]) if more else None,
+                "next_cursor": next_cursor,
             }
         )
 
